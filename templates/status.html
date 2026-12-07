@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="head"><div><h1 class="t1">Status</h1><p class="sub">Each node answers DNS from its own local copy, so DNS keeps working while Consul or the other node is down.</p></div></div>
+
+<div class="cards">
+{% for n in nodes %}
+<section class="panel pad card">
+<span class="cardhead"><span class="t2">{{ n.name }}</span><span class="{{ n.pill }}">{{ n.state }}</span></span>
+<span class="mono note">{{ n.sub }}</span>
+<dl class="kv">
+<dt class="note">{{ n.k1 }}</dt><dd class="mono">{{ n.v1 }}</dd>
+<dt class="note">{{ n.k2 }}</dt><dd>{{ n.v2 }}</dd>
+</dl>
+</section>
+{% endfor %}
+</div>
+{% if !peers_note.is_empty() %}<span class="note">{{ peers_note }}</span>{% endif %}
+
+<div class="grid2">
+<section class="panel" aria-label="Listeners">
+<h2 class="t2 panelhead">Listeners on this node</h2>
+<ul class="list">
+{% for l in listeners %}
+<li class="upstat"><span class="dot"></span><span class="grow">{{ l.name }}</span><span class="mono note">{{ l.addr }}</span></li>
+{% endfor %}
+</ul>
+{% if listeners.is_empty() %}<div class="listfoot note">No listeners are set.</div>{% endif %}
+</section>
+
+<section class="panel" aria-label="Upstreams">
+<h2 class="t2 panelhead">Upstreams</h2>
+<ul class="list">
+{% for u in ups %}
+<li class="upstat"><span class="{{ u.dot }}"></span><span class="mono grow">{{ u.addr }}</span><span class="note">{{ u.group }}</span></li>
+{% endfor %}
+</ul>
+{% if ups.is_empty() %}<div class="listfoot note">No upstreams are set.</div>{% endif %}
+</section>
+</div>
+{% endblock %}

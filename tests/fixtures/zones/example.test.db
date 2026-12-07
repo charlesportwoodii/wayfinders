@@ -1,0 +1,31 @@
+; example.test zone (made-up fixture)
+$ORIGIN example.test.
+$TTL 300
+@   IN SOA ns1.example.test. hostmaster.example.test. (
+        2025080101 ; serial
+        3600       ; refresh
+        900        ; retry
+        1209600    ; expire
+        300 )      ; minimum
+
+; name servers
+@       IN NS ns1.example.test.
+@       IN NS ns2
+ns1     IN A 192.0.2.1
+ns2     IN A 192.0.2.2
+
+; hosts
+www     600 IN A 192.0.2.10 ; web front
+host    IN AAAA 2001:db8::10
+alias   IN CNAME @
+www.lab.example.test. IN CNAME www
+*.apps  IN CNAME www.example.test.
+*.lab   IN CNAME www
+
+; mail and text
+@       IN MX 10 mail.example.test.
+@       IN TXT "v=spf1 -all; not a comment" ; spf policy
+_sip._tcp IN SRV 10 5 5060 sip.example.test.
+
+; certificate authority
+@       IN CAA 0 issue "ca.example.net"

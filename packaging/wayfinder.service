@@ -1,0 +1,32 @@
+[Unit]
+Description=Wayfinder DNS server and manager
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=wayfinder
+Group=wayfinder
+DynamicUser=no
+ExecStart=/usr/local/bin/wayfinder run --config /etc/wayfinder/node.hcl
+Restart=always
+RestartSec=2
+# Port 53, 853 and 443 are below 1024.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+# /var/lib/wayfinder, owned by the wayfinder user.
+StateDirectory=wayfinder
+# The certificate files must be readable by the wayfinder user. Add a group that can read
+# them (for example the group that owns /etc/letsencrypt), then list it here.
+# SupplementaryGroups=ssl-cert
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

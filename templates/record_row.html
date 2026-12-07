@@ -1,0 +1,15 @@
+<li>
+<span class="c-type"><span class="{{ r.cls }}">{{ r.kind }}</span></span>
+<span class="c-name mono">{{ r.name }}</span>
+<span class="c-val mono">{{ r.value }}</span>
+<span class="c-ttl">{{ r.ttl }}</span>
+<span class="c-note">{{ r.note }}</span>
+<span class="c-act">
+{% if let Some(i) = r.idx %}
+<a class="ibtn" href="/zones/{{ zone }}?edit={{ i }}#add-record" aria-label="Edit record"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16z"></path></svg></a>
+<form class="inl" method="post" action="/zones/{{ zone }}/records/{{ i }}/delete"><input type="hidden" name="csrf" value="{{ shell.csrf }}"><input type="hidden" name="index" value="{{ index }}"><button class="ibtn del" type="submit" aria-label="Delete record"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13"></path></svg></button></form>
+{% else %}
+<span class="note">read-only</span>
+{% endif %}
+</span>
+</li>

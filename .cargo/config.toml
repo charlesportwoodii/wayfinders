@@ -1,0 +1,8 @@
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"
+
+# Only used when building for the Raspberry Pi target.
+[env]
+CC_aarch64_unknown_linux_musl = "clang"
+CFLAGS_aarch64_unknown_linux_musl = "--target=aarch64-linux-musl"
+AR_aarch64_unknown_linux_musl = "ar"

@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block content %}
+{% include "banner.html" %}
+<div class="head">
+<div><h1 class="t1">Zones</h1><p class="sub">Answered from these records first. Names with no record here go to the upstream as usual.</p></div>
+<a class="btn primary" href="#add-zone">Add zone</a>
+</div>
+
+<div class="grid2">
+{% for z in zones %}
+<a class="panel pad zcard" href="/zones/{{ z.name }}">
+<span class="zhead"><span class="mono zname">{{ z.name }}</span></span>
+<span class="zstats">
+<span class="zstat"><span class="note">Records</span><span class="zbig">{{ z.count }}</span></span>
+<span class="zstat"><span class="note">Serial</span><span class="mono zval">{{ z.serial }}</span></span>
+</span>
+<span class="note zmix">{{ z.mix }}</span>
+</a>
+{% endfor %}
+</div>
+
+<section class="panel pad stack dashed" id="add-zone" aria-label="Add zone">
+<h2 class="t2">Add zone</h2>
+<form class="stack" method="post" action="/zones">
+<input type="hidden" name="csrf" value="{{ shell.csrf }}">
+<div class="form">
+<label class="field s2">Zone name<input class="input mono" name="name" placeholder="example.org" value="{{ add.name }}" required></label>
+<label class="field s2">Primary name server<input class="input mono" name="mname" placeholder="ns1.example.org." value="{{ add.mname }}" required></label>
+<label class="field s2">Contact (SOA email)<input class="input mono" name="rname" placeholder="hostmaster.example.org." value="{{ add.rname }}" required></label>
+</div>
+<div class="formbar"><span class="note">The zone starts with an SOA and an NS record for the primary name server.</span><button class="btn" type="submit">Create zone</button></div>
+</form>
+</section>
+{% endblock %}

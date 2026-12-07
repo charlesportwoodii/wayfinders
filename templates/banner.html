@@ -1,0 +1,6 @@
+{% if let Some(b) = banner %}
+<div class="msg {{ b.class }}" role="alert"><span class="grow"><strong>{{ b.strong }}</strong> {{ b.text }}</span>
+{% if let Some(r) = b.reload %}<a class="btn" href="{{ r.href }}">{{ r.label }}</a>{% endif %}
+{% if let Some(c) = b.confirm %}<form class="inl" method="post" action="{{ c.action }}"><input type="hidden" name="csrf" value="{{ shell.csrf }}">{% for f in c.fields %}<input type="hidden" name="{{ f.0 }}" value="{{ f.1 }}">{% endfor %}<button class="btn danger" type="submit">{{ c.label }}</button></form>{% endif %}
+</div>
+{% endif %}

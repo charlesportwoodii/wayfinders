@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% block content %}
+{% include "banner.html" %}
+
+<div class="head">
+<div><h1 class="t1">Forwarding</h1><p class="sub">Where names go when no override or zone record answers. Upstreams are tried top to bottom. One that fails its 5-second check is skipped until it answers again.</p></div>
+<a class="btn primary" href="#add-forward">Add forward zone</a>
+</div>
+
+{% for g in groups %}
+<section class="panel" aria-label="{{ g.title }}">
+<div class="grouphead">
+<div><h2 class="t2"><span class="mono medium">{{ g.title }}</span></h2><span class="note">{{ g.kind }}</span></div>
+{% if g.removable %}<form class="inl" method="post" action="/forwards"><input type="hidden" name="csrf" value="{{ shell.csrf }}"><input type="hidden" name="index" value="{{ index }}"><input type="hidden" name="action" value="remove_zone"><input type="hidden" name="group" value="{{ g.id }}"><button class="btn ghost" type="submit">Remove zone</button></form>{% endif %}
+</div>
+<ol class="list">
+{% for u in g.ups %}
+<li class="uprow">
+<span class="note ord">{{ u.order }}</span>
+<span class="mono grow170 medium">{{ u.addr }}</span>
+<span class="{{ u.proto_cls }}">{{ u.proto }}</span>
+<span class="note mono grow190">{{ u.tls }}</span>
+<span class="health"><span class="{{ u.dot }}"></span>{{ u.state }}</span>
+<form class="inl" method="post" action="/forwards"><input type="hidden" name="csrf" value="{{ shell.csrf }}"><input type="hidden" name="index" value="{{ index }}"><input type="hidden" name="action" value="remove_upstream"><input type="hidden" name="group" value="{{ g.id }}"><input type="hidden" name="row" value="{{ loop.index0 }}"><button class="ibtn del" type="submit" aria-label="Remove upstream"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13"></path></svg></button></form>
+</li>
+{% endfor %}
+</ol>
+<form class="upform" method="post" action="/forwards">
+<input type="hidden" name="csrf" value="{{ shell.csrf }}">
+<input type="hidden" name="index" value="{{ index }}">
+<input type="hidden" name="action" value="add_upstream">
+<input type="hidden" name="group" value="{{ g.id }}">
+<label class="field w190">Upstream address<input class="input mono" name="address" placeholder="192.0.2.53:853" required></label>
+<label class="field w120">Protocol<select class="input" name="protocol"><option value="udp">UDP</option><option value="tcp">TCP</option><option value="tls">DoT</option></select></label>
+<label class="field w190">TLS name (DoT only)<input class="input mono" name="tls_name" placeholder="dns.example.net"></label>
+<button class="btn" type="submit">Add upstream</button>
+</form>
+</section>
+{% endfor %}
+
+<section class="panel pad stack dashed" id="add-forward" aria-label="Add forward zone">
+<h2 class="t2">Add forward zone</h2>
+<form class="stack" method="post" action="/forwards">
+<input type="hidden" name="csrf" value="{{ shell.csrf }}">
+<input type="hidden" name="index" value="{{ index }}">
+<input type="hidden" name="action" value="add_zone">
+<div class="form">
+<label class="field s2">Zone name<input class="input mono" name="name" value="{{ form.name }}" placeholder="lexa.example.test" required></label>
+<label class="field s2">First upstream<input class="input mono" name="address" value="{{ form.address }}" placeholder="192.0.2.53:853" required></label>
+<label class="field s1">Protocol<select class="input" name="protocol"><option value="udp"{% if form.protocol == "udp" %} selected{% endif %}>UDP</option><option value="tcp"{% if form.protocol == "tcp" %} selected{% endif %}>TCP</option><option value="tls"{% if form.protocol == "tls" %} selected{% endif %}>DoT</option></select></label>
+<label class="field s1">TLS name<input class="input mono" name="tls_name" value="{{ form.tls_name }}" placeholder="dns.example.net"></label>
+</div>
+<div class="formbar"><span class="note">Names under this zone go to its upstreams, not to the default ones.</span><button class="btn primary" type="submit">Add forward zone</button></div>
+</form>
+</section>
+
+<section class="panel pad cachebar" aria-label="Cache">
+<div class="cachetext"><h2 class="t2">Cache</h2><span class="note">Only forwarded answers are cached. Local records are always fresh.</span></div>
+<form class="cacheform" method="post" action="/forwards">
+<input type="hidden" name="csrf" value="{{ shell.csrf }}">
+<input type="hidden" name="index" value="{{ index }}">
+<input type="hidden" name="action" value="cache">
+<label class="field w150">Longest TTL (seconds)<input class="input mono" name="max_ttl" value="{{ max_ttl }}" required></label>
+<label class="field w150">Entries<input class="input mono" name="size" value="{{ size }}" required></label>
+<button class="btn" type="submit">Save cache</button>
+</form>
+</section>
+{% endblock %}

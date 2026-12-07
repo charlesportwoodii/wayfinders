@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+{% block content %}
+<span class="crumb"><a href="/zones">Zones</a> / {{ zone }}</span>
+
+{% include "banner.html" %}
+
+<div class="head">
+<div>
+<h1 class="t1 mono">{{ zone }}</h1>
+<p class="sub">{{ total }} records. Serial <span class="mono">{{ soa.serial }}</span>.</p>
+</div>
+<div class="acts"><a class="btn" href="/history/zones%2F{{ zone }}">History</a><a class="btn" href="#zone-settings">Zone settings</a><a class="btn primary" href="#add-record">Add record</a></div>
+</div>
+
+<section class="panel pad stack newrec" id="add-record" aria-label="{{ form.title }}">
+<h2 class="t2">{{ form.title }}</h2>
+<form class="stack" method="post" action="{{ form.action }}">
+<input type="hidden" name="csrf" value="{{ shell.csrf }}">
+<input type="hidden" name="index" value="{{ index }}">
+<div class="form">
+<label class="field s1">Type<select class="input" name="type">{% for t in form.types %}<option{% if t.1 %} selected{% endif %}>{{ t.0 }}</option>{% endfor %}</select></label>
+<label class="field s2">Name<span class="affix"><input class="input mono" name="name" value="{{ form.name }}" required><span class="mono">.{{ zone }}</span></span></label>
+<label class="field s2">Value<input class="input mono" name="value" value="{{ form.value }}" required></label>
+<label class="field s1">TTL<input class="input" name="ttl" value="{{ form.ttl }}" placeholder="Zone default"></label>
+<label class="field s6">Note (optional)<input class="input" name="note" value="{{ form.note }}"></label>
+</div>
+<span class="note">Value: A and AAAA take an address. CNAME and NS take a name. MX takes a priority and a name. SRV takes priority, weight, port and a name. TXT takes the text. Targets with a dot are full names; a single word is in this zone; @ is the zone itself.</span>
+<div class="formbar"><span class="note">Saves to both nodes. The serial goes up by one.</span>{% if form.editing %}<a class="btn ghost" href="/zones/{{ zone }}">Cancel</a>{% endif %}<button class="btn primary" type="submit">{{ form.submit }}</button></div>
+</form>
+</section>
+
+<form class="filterbar" method="get" action="/zones/{{ zone }}">
+<label class="filterbox"><span class="sr">Filter records</span><input class="input" name="q" value="{{ q }}" placeholder="Filter by name, value or note"></label>
+{% if !kind.is_empty() %}<input type="hidden" name="type" value="{{ kind }}">{% endif %}
+<button class="btn" type="submit">Filter</button>
+<div class="chips" role="group" aria-label="Record type">{% for c in chips %}<a class="chip{% if c.on %} on{% endif %}" href="{{ c.href }}">{{ c.label }}</a>{% endfor %}</div>
+</form>
+
+<section class="panel" aria-label="Records">
+<ul class="list">
+<li class="hd"><span>Type</span><span>Name</span><span>Value</span><span>TTL</span><span>Note</span><span></span></li>
+{% for r in rows %}{% include "record_row.html" %}{% endfor %}
+</ul>
+<div class="listfoot note"><span>Showing {{ rows.len() }} of {{ total }}</span>{% if filtered %}<a href="/zones/{{ zone }}">Show all</a>{% endif %}</div>
+</section>
+
+<section class="panel pad stack" id="zone-settings" aria-label="Zone settings">
+<h2 class="t2">Zone settings</h2>
+<form class="stack" method="post" action="/zones/{{ zone }}/soa">
+<input type="hidden" name="csrf" value="{{ shell.csrf }}">
+<input type="hidden" name="index" value="{{ index }}">
+<div class="form">
+<label class="field s3">Primary name server<input class="input mono" name="mname" value="{{ soa.mname }}" required></label>
+<label class="field s3">Contact (SOA email)<input class="input mono" name="rname" value="{{ soa.rname }}" required></label>
+<label class="field s1">Serial<input class="input mono" value="{{ soa.serial }}" disabled></label>
+<label class="field s1">Refresh<input class="input mono" name="refresh" value="{{ soa.refresh }}" required></label>
+<label class="field s1">Retry<input class="input mono" name="retry" value="{{ soa.retry }}" required></label>
+<label class="field s1">Expire<input class="input mono" name="expire" value="{{ soa.expire }}" required></label>
+<label class="field s1">Minimum<input class="input mono" name="minimum" value="{{ soa.minimum }}" required></label>
+<label class="field s1">Default TTL<input class="input mono" name="ttl" value="{{ soa.ttl }}" required></label>
+</div>
+<div class="formbar"><span class="note">Times are in seconds. The serial goes up by one when you save.</span><button class="btn primary" type="submit">Save SOA</button></div>
+</form>
+<form class="formbar sep" method="post" action="/zones/{{ zone }}/delete">
+<input type="hidden" name="csrf" value="{{ shell.csrf }}">
+<input type="hidden" name="index" value="{{ index }}">
+<span class="note">Deleting removes the zone from both nodes. A copy stays in History.</span><button class="btn danger" type="submit">Delete zone</button>
+</form>
+</section>
+{% endblock %}

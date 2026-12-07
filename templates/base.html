@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false}'>
+<title>Wayfinder: {{ title }}</title>
+<link rel="stylesheet" href="/assets/style.css?v={{ shell.version }}">
+<script src="/assets/htmx.min.js?v={{ shell.version }}" defer></script>
+</head>
+<body>
+{% block page %}
+<div class="wf-c">
+<div class="wf">
+
+<nav class="side" aria-label="Main">
+<div class="brand"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#8AB4F8" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="9.5"></circle><path d="M15.5 8.5 13.4 13.4 8.5 15.5 10.6 10.6Z" fill="#8AB4F8"></path></svg>Wayfinder<span class="node"><span class="{{ shell.dot }}"></span><b>{{ shell.node_name }}</b></span></div>
+<div class="nodecard"><span>This node</span><b><span class="{{ shell.dot }}"></span>{{ shell.node_name }}</b><span class="mono">{{ shell.state }}</span></div>
+<div class="nav">
+<a href="/zones"{% if shell.active == "zones" %} class="on" aria-current="page"{% endif %}>Zones</a>
+<a href="/overrides"{% if shell.active == "overrides" %} class="on" aria-current="page"{% endif %}>Overrides</a>
+<a href="/forwards"{% if shell.active == "forwards" %} class="on" aria-current="page"{% endif %}>Forwarding</a>
+<a href="/history"{% if shell.active == "history" %} class="on" aria-current="page"{% endif %}>History</a>
+<a href="/status"{% if shell.active == "status" %} class="on" aria-current="page"{% endif %}>Status</a>
+</div>
+<form class="signout" method="post" action="/logout">
+<input type="hidden" name="csrf" value="{{ shell.csrf }}">
+<button class="out" type="submit">Sign out</button>
+</form>
+</nav>
+
+<main class="main">
+{% for p in shell.problems %}
+<div class="msg bad" role="alert"><span class="grow"><strong>{{ p.key }}</strong> {{ p.detail }}. This node still serves the last good copy.</span></div>
+{% endfor %}
+{% block content %}{% endblock %}
+</main>
+
+</div>
+</div>
+{% endblock %}
+</body>
+</html>

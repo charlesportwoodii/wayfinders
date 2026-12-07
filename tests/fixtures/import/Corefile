@@ -1,0 +1,45 @@
+# Made-up fixture with the shape of a real multi-listener Corefile.
+lexa:1054 {
+    forward . tls://192.0.2.53:18853 {
+        tls_servername dns.example.test
+    }
+    errors
+}
+
+consul:1054 {
+    forward . 127.0.0.1:8600
+}
+
+.:1054 {
+    hosts {
+        0.0.0.0 ads.example.net
+        192.0.2.20 printer.example.test printer
+        fallthrough
+    }
+    file db.example.test example.test {
+        fallthrough
+    }
+    file db.example.net example.net {
+        fallthrough
+    }
+    forward . tls://198.51.100.1 tls://198.51.100.2 {
+        tls_servername resolver.example.net
+        max_fails 3
+        policy sequential
+        expire 10s
+        health_check 5s
+    }
+    cache 45
+    reload
+    errors
+    debug
+}
+
+tls://.:853 {
+    tls /etc/example/cert.pem /etc/example/key.pem
+    forward . 127.0.0.1:1054
+}
+
+.:53 {
+    forward . 127.0.0.1:1054
+}

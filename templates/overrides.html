@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% block content %}
+{% include "banner.html" %}
+
+<div class="head">
+<div><h1 class="t1">Overrides</h1><p class="sub">An override wins over every zone and upstream. Other record types for an overridden name get an empty answer, so a blocked name can't leak through IPv6.</p></div>
+<div class="acts"><a class="btn" href="/history/overrides">History</a>
+{% if !rows.is_empty() %}<form class="inl" method="post" action="/overrides"><input type="hidden" name="csrf" value="{{ shell.csrf }}"><input type="hidden" name="index" value="{{ index }}"><input type="hidden" name="action" value="clear"><button class="btn" type="submit">Clear all</button></form>{% endif %}
+<a class="btn primary" href="#add-override">Add override</a></div>
+</div>
+
+<section class="panel pad stack newrec" id="add-override" aria-label="Add override">
+<h2 class="t2">{% if form.editing.is_some() %}Edit override{% else %}New override{% endif %}</h2>
+<form class="stack" method="post" action="/overrides">
+<input type="hidden" name="csrf" value="{{ shell.csrf }}">
+<input type="hidden" name="index" value="{{ index }}">
+{% if let Some(i) = form.editing %}<input type="hidden" name="action" value="edit"><input type="hidden" name="row" value="{{ i }}">{% else %}<input type="hidden" name="action" value="add">{% endif %}
+<div class="form">
+<label class="field s3">Hostname<input class="input mono" name="host" value="{{ form.host }}" placeholder="play.example.net" required></label>
+<label class="field s1">Answer with IP<input class="input mono" name="ip" value="{{ form.ip }}" placeholder="192.0.2.7" required></label>
+<label class="field s2">Note (optional)<input class="input" name="note" value="{{ form.note }}"></label>
+</div>
+<div class="formbar"><span class="note">Use <span class="mono">0.0.0.0</span> to block a name. Several hostnames, split by spaces, share one answer.</span>{% if form.editing.is_some() %}<a class="btn ghost" href="/overrides">Cancel</a>{% endif %}<button class="btn primary" type="submit">Save override</button></div>
+</form>
+</section>
+
+<section class="panel" aria-label="Overrides">
+<ul class="list cols4">
+<li class="hd"><span></span><span>Hostname</span><span>Answer</span><span>Note</span><span></span></li>
+{% for r in rows %}
+<li>
+<span class="c-type"><span class="{{ r.dot }} gap"></span></span>
+<span class="c-name mono">{{ r.name }}</span>
+<span class="c-val"><span class="{{ r.cls }}">{{ r.answer }}</span></span>
+<span class="c-note">{{ r.note }}</span>
+<span class="c-act">
+<a class="ibtn" href="/overrides?edit={{ r.idx }}#add-override" aria-label="Edit override"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16z"></path></svg></a>
+<form class="inl" method="post" action="/overrides"><input type="hidden" name="csrf" value="{{ shell.csrf }}"><input type="hidden" name="index" value="{{ index }}"><input type="hidden" name="action" value="delete"><input type="hidden" name="row" value="{{ r.idx }}"><button class="ibtn del" type="submit" aria-label="Delete override"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13"></path></svg></button></form>
+</span>
+</li>
+{% endfor %}
+</ul>
+{% if rows.is_empty() %}<div class="listfoot note">No overrides yet.</div>{% endif %}
+</section>
+{% endblock %}

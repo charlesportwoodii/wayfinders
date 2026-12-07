@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block content %}
+{% include "banner.html" %}
+
+<div class="head">
+<div><h1 class="t1">History</h1><p class="sub">The last 50 versions of each item. Restoring saves the old version as a new change, so a restore can be undone too.</p></div>
+<form class="itempick" method="get" action="/history">
+<label class="field itemfield">Item<select class="input mono" name="item">{% for i in items %}<option{% if i.on %} selected{% endif %}>{{ i.key }}</option>{% endfor %}</select></label>
+<button class="btn" type="submit">Show</button>
+</form>
+</div>
+
+{% if key.is_empty() %}
+<section class="panel pad"><span class="note">Pick an item to see its earlier versions.</span></section>
+{% else %}
+<div class="histwrap">
+<ol class="panel versions" aria-label="Versions">
+<li class="ver now"><span class="verhead"><b>Now</b></span><span class="note">Current version</span></li>
+{% for v in versions %}
+<li><a class="ver{% if v.on %} on{% endif %}" href="{{ v.href }}"><span class="verhead"><b>{{ v.when }}</b><span class="mono note">{{ v.serial }}</span></span><span class="note">{{ v.summary }}</span></a></li>
+{% endfor %}
+</ol>
+
+<section class="panel diffpanel" aria-label="Changes in this version">
+{% if diff.is_empty() %}
+<div class="grouphead"><div><h2 class="t2">{{ key }}</h2><span class="note">No earlier versions yet.</span></div></div>
+{% else %}
+<div class="grouphead">
+<div><h2 class="t2">{{ heading }}</h2><span class="note">{{ effect }}</span></div>
+<form class="inl" method="post" action="/history/{{ enc }}/restore"><input type="hidden" name="csrf" value="{{ shell.csrf }}"><input type="hidden" name="at" value="{{ at }}"><input type="hidden" name="index" value="{{ live_index }}"><button class="btn primary" type="submit">Restore this version</button></form>
+</div>
+<div class="diff">
+{% for d in diff %}
+<div class="{{ d.cls }}"><i>{{ d.sign }}</i>{{ d.text }}</div>
+{% endfor %}
+</div>
+{% endif %}
+</section>
+</div>
+{% endif %}
+{% endblock %}

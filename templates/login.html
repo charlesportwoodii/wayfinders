@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block page %}
+<div class="wf-c login-wrap">
+<form class="panel login-card" method="post" action="/login">
+<div class="brand big"><svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="#8AB4F8" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="9.5"></circle><path d="M15.5 8.5 13.4 13.4 8.5 15.5 10.6 10.6Z" fill="#8AB4F8"></path></svg><h1>Wayfinder</h1></div>
+<span class="note">Sign in to <span class="mono">{{ shell.node_name }}</span>. Changes save to both nodes.</span>
+{% if error %}<div class="msg bad" role="alert">Wrong username or password.</div>{% endif %}
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<label class="field">Username<input class="input" name="username" autocomplete="username" required></label>
+<label class="field">Password<input class="input" type="password" name="password" autocomplete="current-password" required></label>
+<button class="btn primary full" type="submit">Sign in</button>
+<span class="note center">LAN only, over HTTPS</span>
+</form>
+</div>
+{% endblock %}

@@ -1,0 +1,15 @@
+; example.test zone (made-up fixture)
+$ORIGIN example.test.
+$TTL 300
+@   IN SOA ns1.example.test. hostmaster.example.test. (
+        2025080101 ; serial
+        3600       ; refresh
+        900        ; retry
+        1209600    ; expire
+        300 )      ; minimum
+
+@       IN NS ns1.example.test.
+ns1     IN A 192.0.2.1
+www     IN A 192.0.2.10
+alias   IN CNAME www.example.test.
+alias   IN CNAME www2.example.test.
