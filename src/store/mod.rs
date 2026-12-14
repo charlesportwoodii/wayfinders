@@ -1,18 +1,14 @@
 //! Sync of the Consul KV tree into the live snapshot and the local copy on disk.
 
-pub mod apply;
-pub mod local;
-pub mod sync;
-pub mod write;
+mod apply;
+mod local;
+mod sync;
+mod write;
 
-pub use apply::{ApplyOutcome, Problem, ProblemKind, apply};
+pub use apply::{
+    Applier, ApplyOutcome, FLAG_CONFIRM_BULK, FLAG_INTENTIONAL_EMPTY, Problem, ProblemKind, Seen,
+    SeenMap,
+};
 pub use local::LocalCopy;
-pub use sync::{SyncHandle, SyncOptions, SyncStatus, Syncer};
-
-#[derive(Debug, thiserror::Error)]
-pub enum StoreError {
-    #[error("local copy io error: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("local copy is damaged: {0}")]
-    Bad(String),
-}
+pub use sync::{OnChange, SyncHandle, SyncOptions, SyncStatus, Syncer};
+pub use write::{HistoryEntry, SaveOutcome, Writer};

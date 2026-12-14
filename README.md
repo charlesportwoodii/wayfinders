@@ -1,20 +1,14 @@
 # Wayfinder
 
-Wayfinder is a DNS server for a small home network. It replaces CoreDNS and DNSProxy with one
-static binary. It has a web UI to edit zones and overrides. It keeps two or more nodes in sync
-through Consul KV.
+Wayfinder is a DNS server + service for home networks providing multi-node HA through Consul KV with support for:
 
-- Local zones with split-horizon: if a zone has the record, Wayfinder answers it. If not, the
-  query goes to the upstream.
-- Overrides in `/etc/hosts` format. An override wins over every zone and upstream. Use
-  `0.0.0.0` to block a name.
+- Local zones with split-horizon
+- Overrides in `/etc/hosts` format
 - Forward zones (for example `consul` or an internal TLD) with their own upstreams.
-- Plain DNS (UDP, TCP), DoT, DoQ, DoH and DoH3, from one process and one certificate.
+- Plain DNS (UDP, TCP), DoT, DoQ, DoH and DoH3
 - One web UI on the same port as DoH. Zones, records, overrides, forwarding, history with
   restore, and node status.
 - Small: built for a Raspberry Pi. Target idle memory is under 30 MB.
-
-No DNSSEC. Wayfinder does not sign zones and does not pass DNSSEC records through.
 
 ## How it works
 
@@ -35,31 +29,6 @@ stops.
                   DNS + DoT/DoQ/DoH/DoH3 + web UI on each node
 ```
 
-Every save from the UI is a check-and-set write. If another save came first, the UI tells you
-and nothing is overwritten. The old value goes to history (50 versions per key).
-
-Sync has safety rules, so one bad write cannot empty a node:
-
-- A value that does not parse is not applied. The node keeps the last good value.
-- A deleted zone is removed only when the UI wrote a tombstone with it. Tombstones stay 30 days.
-- A save that removes more than half of a zone's records is applied only after the UI asks
-  "are you sure".
-- An empty prefix, empty overrides, or a `shared.hcl` with no default upstream is not applied
-  without a marker.
-
-### Resolution order
-
-For each query:
-
-1. **Overrides.** An exact name match answers from the override. A type that the override does
-   not have (for example AAAA for an IPv4 entry) gets an empty answer, so a blocked name cannot
-   leak through IPv6.
-2. **Local zones.** The longest zone that holds the name answers if it has records of the asked
-   type, or a CNAME, for that name (exact or wildcard). A CNAME target is resolved through this
-   same order. In all other cases the query falls through.
-3. **Forward zones.** The longest matching forward zone sends the query to its upstreams.
-4. **Default upstreams.**
-
 ## Ports
 
 | Port | Protocol | Listener kind |
@@ -79,47 +48,8 @@ There are two kinds of config.
 
 ### `node.hcl` (local to each node, not synced)
 
-Default path: `/etc/wayfinder/node.hcl`. See [examples/node.hcl](examples/node.hcl) for every
-key.
+See examples configuration
 
-```hcl
-node_name = "node-a.example.test"
-data_dir  = "/var/lib/wayfinder"
-
-listener "udp"   { addr = "0.0.0.0:53" }
-listener "tcp"   { addr = "0.0.0.0:53" }
-listener "dot"   { addr = "0.0.0.0:853" }
-listener "doq"   { addr = "0.0.0.0:853" }
-listener "https" { addr = "0.0.0.0:443" }
-listener "doh3"  { addr = "0.0.0.0:443" }
-
-tls {
-  cert = "/etc/wayfinder/tls/example.test.crt"
-  key  = "/etc/wayfinder/tls/example.test.key"
-}
-
-auth {
-  username      = "admin"
-  password_hash = "<output of wayfinder hash-password>"
-}
-
-consul {
-  address = "http://127.0.0.1:8500"
-  token   = "<consul ACL token>"
-  prefix  = "wayfinder/"
-}
-
-log {
-  level     = "info"
-  query_log = false
-}
-```
-
-Unknown keys are an error. Wayfinder reloads the certificate files every 30 seconds, so a
-renewed certificate needs no restart.
-
-Use `0.0.0.0` for IPv4 listeners. A `[::]` wildcard is dual-stack on Linux and clashes with
-`0.0.0.0` on the same port. To listen on IPv6, give a specific IPv6 address.
 
 ### `shared.hcl` (in Consul KV, edited in the UI)
 
@@ -195,52 +125,17 @@ wayfinder hash-password
   printf '%s' 'a long password' | wayfinder hash-password
   ```
 
-## Build
+## Build and test
 
-Requires Rust 1.98 or later (edition 2024). All TLS uses the `ring` crypto provider. There is
-no OpenSSL and no aws-lc-rs.
-
-Native build (Windows, Linux, macOS):
+Every build and test is a mise task. `mise tasks` lists them.
 
 ```
-cargo build --release
+mise run preflight   # check pwsh, rustc, WSL distro, clang and ar
+mise run check       # clippy, warnings are errors
+mise run test        # integration tests; add a filter to run fewer
+mise run e2e         # end-to-end tests
+mise run build-pi    # static aarch64 binary, built in WSL
 ```
-
-Raspberry Pi (aarch64, static musl binary), from Linux or WSL with `clang` and `ar` installed:
-
-```
-rustup target add aarch64-unknown-linux-musl
-cargo build --release --target aarch64-unknown-linux-musl
-```
-
-[.cargo/config.toml](.cargo/config.toml) sets the linker (`rust-lld`) and the C compiler for
-that target. The result is
-`target/aarch64-unknown-linux-musl/release/wayfinder`, one static file of about 7 MB.
-
-## Test
-
-```
-cargo clippy --all-targets -- -D warnings
-cargo test -- --skip e2e_
-cargo test e2e_
-```
-
-Tests use a fake Consul. To run the Consul tests against a real agent, set
-`WAYFINDER_CONSUL_BIN` to the path of a `consul` binary.
-
-## Deploy
-
-See [docs/deploy.md](docs/deploy.md). In short:
-
-1. Copy the binary to `/usr/local/bin/wayfinder` on each node.
-2. Create the `wayfinder` user and `/etc/wayfinder`.
-3. Put the certificate in place with a certbot deploy hook.
-4. Write `node.hcl`.
-5. Install [packaging/wayfinder.service](packaging/wayfinder.service) and start it.
-6. Run `wayfinder import` once.
-7. Cut over one node at a time: run on spare ports, compare, then move to the real ports.
-
-To roll back, stop Wayfinder and start the old services again.
 
 ## License
 
