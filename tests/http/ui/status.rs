@@ -3,6 +3,7 @@ use crate::support;
 use hickory_proto::rr::Name;
 use support::fake_consul::FakeConsul;
 use support::fake_dns::FakeDns;
+use support::fake_issuer::FakeIssuer;
 use support::ui_harness::{PREFIX, UiHarness as Fixture};
 use wayfinder::config::{CacheConfig, SharedConfig, Upstream};
 use wayfinder::consul::TxnOp;
@@ -141,4 +142,122 @@ async fn dump_status_page_when_asked() {
     }
     probe.abort();
     std::fs::write(path, page).unwrap();
+}
+
+/// The status page once the first sync has run.
+async fn synced_page(f: &Fixture) -> String {
+    let mut page = f.page("/status").await;
+    for _ in 0..100 {
+        if page.contains("Reachable") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        page = f.page("/status").await;
+    }
+    page
+}
+
+fn day(t: std::time::SystemTime) -> String {
+    use chrono::Datelike;
+    let secs = t.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let d = chrono::DateTime::from_timestamp(secs, 0).unwrap();
+    format!("{:04}-{:02}-{:02}", d.year(), d.month(), d.day())
+}
+
+fn install(f: &Fixture, start_days: i64, end_days: i64) {
+    let (cert, key) = FakeIssuer::pair(
+        &["dns.example.test", "alt.example.test"],
+        start_days,
+        end_days,
+    );
+    f.certs
+        .install_pem(cert.as_bytes(), key.as_bytes())
+        .unwrap();
+}
+
+#[tokio::test]
+async fn status_shows_certificate_names_and_expiry() {
+    let f = Fixture::start_with(FakeConsul::start().await, plain_shared()).await;
+    install(&f, -1, 89);
+    f.client
+        .cas_put(
+            &format!("{PREFIX}acme/issued"),
+            br#"{"node":"node-b.example.test","at_ms":1}"#,
+            0,
+            0,
+        )
+        .await
+        .unwrap();
+    let page = synced_page(&f).await;
+    assert!(page.contains("Certificate"), "{page}");
+    assert!(
+        page.contains("alt.example.test, dns.example.test"),
+        "{page}"
+    );
+    assert!(page.contains("Expires"));
+    assert!(
+        page.contains(&day(f.certs.info().unwrap().not_after)),
+        "{page}"
+    );
+    assert!(page.contains("Issued by"));
+    assert!(page.contains("node-b.example.test"));
+    assert!(
+        page.contains(r#"<span class="pill ok">Valid</span>"#),
+        "{page}"
+    );
+}
+
+#[tokio::test]
+async fn status_shows_no_certificate() {
+    let f = Fixture::start_with(FakeConsul::start().await, plain_shared()).await;
+    let page = synced_page(&f).await;
+    assert!(page.contains("None yet"), "{page}");
+    assert!(
+        page.contains(r#"<span class="pill bad">No certificate</span>"#),
+        "{page}"
+    );
+}
+
+#[tokio::test]
+async fn status_shows_expired_certificate() {
+    let f = Fixture::start_with(FakeConsul::start().await, plain_shared()).await;
+    install(&f, -100, -10);
+    let page = synced_page(&f).await;
+    assert!(
+        page.contains(r#"<span class="pill bad">Expired</span>"#),
+        "{page}"
+    );
+}
+
+#[tokio::test]
+async fn status_shows_last_renewal_error() {
+    let f = Fixture::start_with(FakeConsul::start().await, plain_shared()).await;
+    install(&f, -70, 20);
+    let backoff = r#"{"failures":2,"next_at_ms":1,"last_error":"cloudflare: token refused","node":"node-b.example.test"}"#;
+    f.client
+        .cas_put(&format!("{PREFIX}acme/backoff"), backoff.as_bytes(), 0, 0)
+        .await
+        .unwrap();
+    let page = synced_page(&f).await;
+    assert!(
+        page.contains(
+            r#"<span class="pill warn">Renewal failed: cloudflare: token refused</span>"#
+        ),
+        "{page}"
+    );
+}
+
+#[tokio::test]
+async fn status_shows_renewal_error_with_no_certificate() {
+    let f = Fixture::start_with(FakeConsul::start().await, plain_shared()).await;
+    let backoff = r#"{"failures":1,"next_at_ms":1,"last_error":"cloudflare: token refused","node":"node-a.example.test"}"#;
+    f.client
+        .cas_put(&format!("{PREFIX}acme/backoff"), backoff.as_bytes(), 0, 0)
+        .await
+        .unwrap();
+    let page = synced_page(&f).await;
+    assert!(
+        page.contains(r#"<span class="pill bad">No certificate. Renewal failed: cloudflare: token refused</span>"#),
+        "{page}"
+    );
 }

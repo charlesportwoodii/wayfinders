@@ -27,6 +27,22 @@ impl HclReader {
             .ok_or_else(|| ConfigError::Invalid(format!("`{key}` is required")))
     }
 
+    pub(crate) fn opt_str_list(body: &Body, key: &str) -> Result<Option<Vec<String>>, ConfigError> {
+        let bad = || ConfigError::Invalid(format!("`{key}` must be a list of strings"));
+        match Self::find_attr(body, key) {
+            None => Ok(None),
+            Some(Expression::Array(items)) => items
+                .iter()
+                .map(|e| match e {
+                    Expression::String(s) => Ok(s.clone()),
+                    _ => Err(bad()),
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(Some),
+            Some(_) => Err(bad()),
+        }
+    }
+
     pub(crate) fn opt_bool(body: &Body, key: &str) -> Result<Option<bool>, ConfigError> {
         match Self::find_attr(body, key) {
             None => Ok(None),

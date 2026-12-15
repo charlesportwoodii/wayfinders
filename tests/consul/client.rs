@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use support::fake_consul::FakeConsul;
 use url::Url;
-use wayfinder::consul::{Client, TxnOp};
+use wayfinder::consul::{Client, SessionRequest, TxnOp};
 use wayfinder::errors::ConsulError;
 
 fn client(fake: &FakeConsul) -> Client {
@@ -355,4 +355,120 @@ async fn real_consul_smoke() {
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&dir);
     result
+}
+
+fn lock_session() -> SessionRequest {
+    SessionRequest::new(
+        "wayfinder-acme".into(),
+        Duration::from_secs(60),
+        Duration::from_secs(15),
+    )
+}
+
+#[tokio::test]
+async fn acquire_is_exclusive() {
+    let fake = FakeConsul::start().await;
+    let c = client(&fake);
+    let a = c.session_create(&lock_session()).await.unwrap();
+    let b = c.session_create(&lock_session()).await.unwrap();
+    assert_ne!(a, b);
+    assert!(c.acquire("wf/acme/lock", b"node-a", &a).await.unwrap());
+    assert!(!c.acquire("wf/acme/lock", b"node-b", &b).await.unwrap());
+    let held = c.get("wf/acme/lock").await.unwrap().unwrap();
+    assert_eq!(held.value, b"node-a");
+    assert_eq!(fake.session_creates(), 2);
+}
+
+#[tokio::test]
+async fn session_expires_after_ttl_without_renew() {
+    let fake = FakeConsul::start().await;
+    let c = client(&fake);
+    let short = SessionRequest::new("short".into(), Duration::from_secs(1), Duration::ZERO);
+    let a = c.session_create(&short).await.unwrap();
+    assert!(c.acquire("wf/acme/lock", b"node-a", &a).await.unwrap());
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(!c.session_renew(&a).await.unwrap());
+    let b = c.session_create(&lock_session()).await.unwrap();
+    assert!(c.acquire("wf/acme/lock", b"node-b", &b).await.unwrap());
+}
+
+#[tokio::test]
+async fn release_lets_another_acquire() {
+    let fake = FakeConsul::start().await;
+    let c = client(&fake);
+    let a = c.session_create(&lock_session()).await.unwrap();
+    let b = c.session_create(&lock_session()).await.unwrap();
+    assert!(c.acquire("wf/acme/lock", b"node-a", &a).await.unwrap());
+    assert!(!c.release("wf/acme/lock", &b).await.unwrap());
+    assert!(c.release("wf/acme/lock", &a).await.unwrap());
+    assert!(c.acquire("wf/acme/lock", b"node-b", &b).await.unwrap());
+}
+
+#[tokio::test]
+async fn expired_session_releases_lock() {
+    let fake = FakeConsul::start().await;
+    let c = client(&fake);
+    let a = c.session_create(&lock_session()).await.unwrap();
+    assert!(c.acquire("wf/acme/lock", b"node-a", &a).await.unwrap());
+    let before = c.list("wf/", None).await.unwrap().index;
+    fake.expire_sessions();
+    assert!(c.list("wf/", None).await.unwrap().index > before);
+    let b = c.session_create(&lock_session()).await.unwrap();
+    assert!(c.acquire("wf/acme/lock", b"node-b", &b).await.unwrap());
+    assert!(c.acquire("wf/acme/other", b"x", &a).await.is_err());
+}
+
+#[tokio::test]
+async fn renew_of_gone_session_is_false() {
+    let fake = FakeConsul::start().await;
+    let c = client(&fake);
+    let a = c.session_create(&lock_session()).await.unwrap();
+    assert!(c.session_renew(&a).await.unwrap());
+    c.session_destroy(&a).await.unwrap();
+    assert!(!c.session_renew(&a).await.unwrap());
+    let b = c.session_create(&lock_session()).await.unwrap();
+    fake.expire_sessions();
+    assert!(!c.session_renew(&b).await.unwrap());
+}
+
+#[tokio::test]
+async fn txn_check_session_fails_for_non_holder() {
+    let fake = FakeConsul::start().await;
+    let c = client(&fake);
+    let a = c.session_create(&lock_session()).await.unwrap();
+    let b = c.session_create(&lock_session()).await.unwrap();
+    assert!(c.acquire("wf/acme/lock", b"node-a", &a).await.unwrap());
+    let write = |session: &str| {
+        vec![
+            TxnOp::CheckSession {
+                key: "wf/acme/lock".into(),
+                session: session.to_owned(),
+            },
+            TxnOp::Set {
+                key: "wf/tls/cert".into(),
+                value: b"cert".to_vec(),
+                flags: 0,
+            },
+        ]
+    };
+    assert!(!c.txn(&write(&b)).await.unwrap());
+    assert!(c.get("wf/tls/cert").await.unwrap().is_none());
+    assert!(c.txn(&write(&a)).await.unwrap());
+    assert_eq!(c.get("wf/tls/cert").await.unwrap().unwrap().value, b"cert");
+    fake.expire_sessions();
+    assert!(!c.txn(&write(&a)).await.unwrap());
+}
+
+#[tokio::test]
+async fn get_returns_exact_key_only() {
+    let fake = FakeConsul::start().await;
+    let c = client(&fake);
+    assert!(c.cas_put("wf/a", b"one", 0, 0).await.unwrap());
+    assert!(c.cas_put("wf/ab", b"two", 0, 0).await.unwrap());
+    let a = c.get("wf/a").await.unwrap().unwrap();
+    assert_eq!(a.key, "wf/a");
+    assert_eq!(a.value, b"one");
+    assert!(c.get("wf/missing").await.unwrap().is_none());
+    assert_eq!(fake.get("wf/ab"), Some(b"two".to_vec()));
+    assert_eq!(fake.get("wf/missing"), None);
 }

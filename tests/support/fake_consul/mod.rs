@@ -1,4 +1,5 @@
-//! In-process fake Consul on 127.0.0.1:0: `/v1/kv` and `/v1/txn` with real blocking queries.
+//! In-process fake Consul on 127.0.0.1:0: `/v1/kv`, `/v1/txn` and `/v1/session` with real
+//! blocking queries.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -23,10 +24,12 @@ use url::Url;
 
 mod entry;
 mod inner;
+mod session;
 mod shared;
 
 use entry::Entry;
 use inner::Inner;
+use session::Session;
 use shared::Shared;
 
 type App = Arc<Shared>;
@@ -61,6 +64,12 @@ impl FakeConsul {
             )
             .route("/v1/kv/{*key}", get(kv_get).put(kv_put).delete(kv_delete))
             .route("/v1/txn", axum::routing::put(txn))
+            .route("/v1/session/create", axum::routing::put(session_create))
+            .route("/v1/session/renew/{id}", axum::routing::put(session_renew))
+            .route(
+                "/v1/session/destroy/{id}",
+                axum::routing::put(session_destroy),
+            )
             .with_state(shared.clone());
         let task = tokio::spawn(async move {
             // Connections live in the set, so stopping (aborting) this task drops them too.
@@ -110,6 +119,9 @@ fn note_token(s: &App, h: &HeaderMap) -> bool {
     let mut inner = s.inner.lock().unwrap();
     let ok = inner.required_token.is_none() || inner.required_token == t;
     inner.tokens.push(t);
+    if inner.end_expired() {
+        commit(s, &mut inner, |_, _| {});
+    }
     ok
 }
 
@@ -161,10 +173,17 @@ async fn list(s: App, h: HeaderMap, prefix: String, q: BTreeMap<String, String>)
     let entries: Vec<Value> = inner
         .data
         .iter()
-        .filter(|(k, _)| k.starts_with(&prefix))
+        .filter(|(k, _)| {
+            if q.contains_key("recurse") {
+                k.starts_with(&prefix)
+            } else {
+                **k == prefix
+            }
+        })
         .map(|(k, e)| {
             json!({"Key": k, "Value": (!e.value.is_empty()).then(|| STANDARD.encode(&e.value)), "Flags": e.flags,
-                   "ModifyIndex": e.modify_index, "CreateIndex": e.modify_index, "LockIndex": 0})
+                   "ModifyIndex": e.modify_index, "CreateIndex": e.modify_index, "LockIndex": 0,
+                   "Session": e.session})
         })
         .collect();
     let mut headers = [("X-Consul-Index", inner.index.to_string())];
@@ -203,6 +222,36 @@ fn put(s: App, h: HeaderMap, key: String, q: BTreeMap<String, String>, body: Byt
     let flags = q.get("flags").and_then(|v| v.parse().ok()).unwrap_or(0);
     let cas = q.get("cas").and_then(|v| v.parse::<u64>().ok());
     let mut inner = s.inner.lock().unwrap();
+    let holder = inner.data.get(&key).and_then(|e| e.session.clone());
+    let mut session = holder.clone();
+    if let Some(sid) = q.get("acquire") {
+        if let Some((k, v)) = inner.before_acquire.take() {
+            commit(&s, &mut inner, |i, idx| {
+                i.data.insert(
+                    k,
+                    Entry {
+                        value: v,
+                        flags: 0,
+                        modify_index: idx,
+                        session: None,
+                    },
+                );
+            });
+        }
+        if !inner.sessions.contains_key(sid) {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "invalid session").into_response();
+        }
+        if holder.as_ref().is_some_and(|h| h != sid) {
+            return "false".into_response();
+        }
+        session = Some(sid.clone());
+    }
+    if let Some(sid) = q.get("release") {
+        if holder.as_ref() != Some(sid) {
+            return "false".into_response();
+        }
+        session = None;
+    }
     if let Some(cas) = cas {
         let current = inner.data.get(&key).map(|e| e.modify_index);
         let ok = if cas == 0 {
@@ -221,6 +270,7 @@ fn put(s: App, h: HeaderMap, key: String, q: BTreeMap<String, String>, body: Byt
                 value: body.to_vec(),
                 flags,
                 modify_index: idx,
+                session,
             },
         );
     });
@@ -302,11 +352,23 @@ async fn txn(State(s): State<App>, h: HeaderMap, body: Bytes) -> Response {
         let key = kv["Key"].as_str().unwrap_or("").to_owned();
         let index = kv["Index"].as_u64().unwrap_or(0);
         let flags = kv["Flags"].as_u64().unwrap_or(0);
+        let op_session = kv["Session"].as_str().map(str::to_owned);
         let value = kv["Value"]
             .as_str()
             .map(|v| STANDARD.decode(v).unwrap_or_default())
             .unwrap_or_default();
         let current = work.get(&key).map(|e| e.modify_index);
+        let holder = work.get(&key).and_then(|e| e.session.clone());
+        if verb == "check-session" {
+            if current.is_none() {
+                errors.push(json!({"OpIndex": n, "What": format!("failed to check session, key {key:?} doesn't exist")}));
+            } else if holder != op_session {
+                errors.push(json!({"OpIndex": n, "What": format!(
+                    "failed session check for key {key:?}, current session {:?} != {:?}",
+                    holder.unwrap_or_default(), op_session.unwrap_or_default())}));
+            }
+            continue;
+        }
         let ok = match verb {
             "set" => true,
             "cas" => {
@@ -332,6 +394,7 @@ async fn txn(State(s): State<App>, h: HeaderMap, body: Bytes) -> Response {
                         value,
                         flags,
                         modify_index: next,
+                        session: holder,
                     },
                 );
             }
@@ -349,4 +412,47 @@ async fn txn(State(s): State<App>, h: HeaderMap, body: Bytes) -> Response {
     }
     commit(&s, &mut inner, |i, _| i.data = work);
     axum::Json(json!({"Results": [], "Errors": null})).into_response()
+}
+
+async fn session_create(State(s): State<App>, h: HeaderMap, body: Bytes) -> Response {
+    if !note_token(&s, &h) {
+        return denied();
+    }
+    let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let ttl = req["TTL"].as_str().map(str::to_owned).unwrap_or_default();
+    let ttl = parse_wait(&BTreeMap::from([("wait".to_owned(), ttl)]));
+    let mut inner = s.inner.lock().unwrap();
+    inner.session_creates += 1;
+    let id = format!("session-{}", inner.session_creates);
+    inner.sessions.insert(id.clone(), Session::new(ttl));
+    axum::Json(json!({"ID": id})).into_response()
+}
+
+async fn session_renew(State(s): State<App>, h: HeaderMap, Path(id): Path<String>) -> Response {
+    if !note_token(&s, &h) {
+        return denied();
+    }
+    let mut inner = s.inner.lock().unwrap();
+    match inner.sessions.get_mut(&id) {
+        Some(sess) => {
+            sess.last_renew = std::time::Instant::now();
+            axum::Json(json!([{"ID": id}])).into_response()
+        }
+        None => (
+            StatusCode::NOT_FOUND,
+            format!("Session id '{id}' not found"),
+        )
+            .into_response(),
+    }
+}
+
+async fn session_destroy(State(s): State<App>, h: HeaderMap, Path(id): Path<String>) -> Response {
+    if !note_token(&s, &h) {
+        return denied();
+    }
+    let mut inner = s.inner.lock().unwrap();
+    if inner.end_sessions(|sid, _| sid == id) {
+        commit(&s, &mut inner, |_, _| {});
+    }
+    "true".into_response()
 }

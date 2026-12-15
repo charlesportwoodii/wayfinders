@@ -10,13 +10,13 @@ if ($PSVersionTable.PSVersion.Major -lt 7) { $fail += "pwsh 7 or newer is requir
 $pin = ((Get-Content rust-toolchain.toml | Where-Object { $_ -match '^channel' }) -replace '[^0-9.]', '')
 $rustc = (rustc --version)
 if ($rustc -notmatch "^rustc $([regex]::Escape($pin))\.") { $fail += "rustc is '$rustc', rust-toolchain.toml pins $pin" }
-wsl -d Ubuntu-24.04 -- true 2>$null
+wsl -d Ubuntu-26.04 -- true 2>$null
 if ($LASTEXITCODE -ne 0) {
-  $fail += "WSL distro Ubuntu-24.04 is missing"
+  $fail += "WSL distro Ubuntu-26.04 is missing"
 } else {
   foreach ($tool in @("clang", "ar")) {
-    wsl -d Ubuntu-24.04 -- which $tool *> $null
-    if ($LASTEXITCODE -ne 0) { $fail += "$tool is missing in Ubuntu-24.04" }
+    wsl -d Ubuntu-26.04 -- which $tool *> $null
+    if ($LASTEXITCODE -ne 0) { $fail += "$tool is missing in Ubuntu-26.04" }
   }
 }
 if ($fail.Count -gt 0) { $fail | ForEach-Object { Write-Output "preflight: $_" }; exit 1 }
@@ -54,7 +54,7 @@ shell = "pwsh -NoLogo -Command"
 run = '''
 $here = (Get-Location).Path
 $inner = 'export PATH="$HOME/.cargo/bin:$PATH"; export CARGO_TARGET_DIR=target/wsl; rustup target add aarch64-unknown-linux-musl && cargo build --release --target aarch64-unknown-linux-musl && file target/wsl/aarch64-unknown-linux-musl/release/wayfinder'
-wsl -d Ubuntu-24.04 --cd $here -- sh -c $inner
+wsl -d Ubuntu-26.04 --cd $here -- sh -c $inner
 exit $LASTEXITCODE
 '''
 

@@ -1,3 +1,4 @@
+mod acme_error;
 mod auth_error;
 mod config_error;
 mod consul_error;
@@ -12,6 +13,7 @@ mod tls_error;
 mod write_error;
 mod zone_error;
 
+pub use acme_error::AcmeError;
 pub use auth_error::AuthError;
 pub use config_error::ConfigError;
 pub use consul_error::ConsulError;

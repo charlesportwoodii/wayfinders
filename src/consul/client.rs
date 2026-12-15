@@ -1,12 +1,10 @@
 use std::time::Duration;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
 use url::Url;
 
 use super::raw_entry::RawEntry;
 use super::txn_failure::TxnFailure;
-use super::{KvEntry, KvList, TxnOp};
+use super::{KvEntry, KvList, SessionRequest, TxnOp};
 use crate::errors::ConsulError;
 
 #[derive(Clone)]
@@ -42,12 +40,13 @@ impl Client {
         Ok(url)
     }
 
-    fn txn_url(&self) -> Result<Url, ConsulError> {
+    fn api_url(&self, path: &[&str]) -> Result<Url, ConsulError> {
         let mut url = self.base.clone();
         url.path_segments_mut()
             .map_err(|()| ConsulError::Url)?
             .pop_if_empty()
-            .extend(["v1", "txn"]);
+            .push("v1")
+            .extend(path);
         Ok(url)
     }
 
@@ -95,22 +94,115 @@ impl Client {
         }
         let index = index.ok_or_else(|| ConsulError::Bad("missing X-Consul-Index".into()))?;
         let raw: Vec<RawEntry> = resp.json().await?;
-        let mut entries = Vec::with_capacity(raw.len());
-        for r in raw {
-            let value = match r.value {
-                Some(v) => STANDARD
-                    .decode(v)
-                    .map_err(|e| ConsulError::Bad(e.to_string()))?,
-                None => Vec::new(),
-            };
-            entries.push(KvEntry {
-                key: r.key,
-                value,
-                flags: r.flags,
-                modify_index: r.modify_index,
-            });
-        }
+        let entries = raw
+            .into_iter()
+            .map(RawEntry::into_entry)
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(KvList { index, entries })
+    }
+
+    /// Read exactly `key`. `None` when it does not exist.
+    pub async fn get(&self, key: &str) -> Result<Option<KvEntry>, ConsulError> {
+        let resp = self
+            .with_token(self.http.get(self.kv_url(key)?))
+            .timeout(PLAIN_TIMEOUT)
+            .send()
+            .await?;
+        let status = resp.status().as_u16();
+        if status == 404 {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(Self::status_err(status));
+        }
+        let raw: Vec<RawEntry> = resp.json().await?;
+        raw.into_iter()
+            .find(|r| r.key == key)
+            .map(RawEntry::into_entry)
+            .transpose()
+    }
+
+    /// Create a session and return its id.
+    pub async fn session_create(&self, req: &SessionRequest) -> Result<String, ConsulError> {
+        let resp = self
+            .with_token(self.http.put(self.api_url(&["session", "create"])?))
+            .timeout(PLAIN_TIMEOUT)
+            .json(&req.to_json())
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(Self::status_err(resp.status().as_u16()));
+        }
+        let body: serde_json::Value = resp.json().await?;
+        body["ID"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| ConsulError::Bad("session create without ID".into()))
+    }
+
+    /// Reset the session TTL. `false` when the session no longer exists.
+    pub async fn session_renew(&self, id: &str) -> Result<bool, ConsulError> {
+        let resp = self
+            .with_token(self.http.put(self.api_url(&["session", "renew", id])?))
+            .timeout(PLAIN_TIMEOUT)
+            .send()
+            .await?;
+        match resp.status().as_u16() {
+            404 => Ok(false),
+            s if (200..300).contains(&s) => {
+                let body: serde_json::Value = resp.json().await?;
+                Ok(body.as_array().is_some_and(|a| !a.is_empty()))
+            }
+            s => Err(Self::status_err(s)),
+        }
+    }
+
+    pub async fn session_destroy(&self, id: &str) -> Result<(), ConsulError> {
+        let resp = self
+            .with_token(self.http.put(self.api_url(&["session", "destroy", id])?))
+            .timeout(PLAIN_TIMEOUT)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(Self::status_err(resp.status().as_u16()));
+        }
+        Ok(())
+    }
+
+    /// Take the lock on `key` for `session` and write `value`. `false` when another session holds it.
+    pub async fn acquire(
+        &self,
+        key: &str,
+        value: &[u8],
+        session: &str,
+    ) -> Result<bool, ConsulError> {
+        self.lock_op(key, value, "acquire", session).await
+    }
+
+    /// Give up the lock on `key`. `false` when `session` does not hold it.
+    pub async fn release(&self, key: &str, session: &str) -> Result<bool, ConsulError> {
+        self.lock_op(key, b"", "release", session).await
+    }
+
+    async fn lock_op(
+        &self,
+        key: &str,
+        value: &[u8],
+        verb: &str,
+        session: &str,
+    ) -> Result<bool, ConsulError> {
+        let mut url = self.kv_url(key)?;
+        url.query_pairs_mut().append_pair(verb, session);
+        let resp = self
+            .with_token(self.http.put(url))
+            .timeout(PLAIN_TIMEOUT)
+            .body(value.to_vec())
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(Self::status_err(resp.status().as_u16()));
+        }
+        Ok(resp.text().await?.trim() == "true")
     }
 
     /// Write `key` if its modify index is `cas` (`0` means only if absent). `false` on conflict.
@@ -153,7 +245,7 @@ impl Client {
     pub async fn txn(&self, ops: &[TxnOp]) -> Result<bool, ConsulError> {
         let body: Vec<_> = ops.iter().map(TxnOp::to_json).collect();
         let resp = self
-            .with_token(self.http.put(self.txn_url()?))
+            .with_token(self.http.put(self.api_url(&["txn"])?))
             .timeout(PLAIN_TIMEOUT)
             .json(&body)
             .send()
@@ -177,7 +269,7 @@ impl Client {
         }
     }
 
-    /// A 409 from `/v1/txn` is a CAS conflict only when every error is an index check. Anything
+    /// A 409 from `/v1/txn` is a conflict only when every error is an index or session check. Anything
     /// else (ACL denial, bad op) is an error.
     fn classify_conflict(body: &str) -> Result<bool, ConsulError> {
         let errors = serde_json::from_str::<TxnFailure>(body)
@@ -189,7 +281,10 @@ impl Client {
         for e in &errors {
             let w = e.what.to_ascii_lowercase();
             // The key is quoted in the text, so check the index phrase first.
-            if w.contains("index is stale") || w.contains("doesn't exist") {
+            if w.contains("index is stale")
+                || w.contains("doesn't exist")
+                || w.contains("session check")
+            {
                 continue;
             }
             if w.contains("permission denied") || w.contains("acl not found") {

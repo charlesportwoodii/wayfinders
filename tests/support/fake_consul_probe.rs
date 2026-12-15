@@ -19,6 +19,32 @@ impl FakeConsul {
         self.shared.tx.send_modify(|v| *v = (lowered, v.1 + 1));
     }
 
+    /// End every session now, as a TTL expiry would, and release its locks.
+    pub fn expire_sessions(&self) {
+        let mut inner = self.shared.inner.lock().unwrap();
+        if inner.end_sessions(|_, _| true) {
+            inner.index += 1;
+            let idx = inner.index;
+            self.shared.tx.send_modify(|v| v.0 = idx);
+        }
+    }
+
+    /// The value stored at exactly `key`.
+    pub fn get(&self, key: &str) -> Option<Vec<u8>> {
+        let inner = self.shared.inner.lock().unwrap();
+        inner.data.get(key).map(|e| e.value.clone())
+    }
+
+    /// Write `key` just before the next lock acquire is handled, as if another node wrote it then.
+    pub fn write_before_next_acquire(&self, key: &str, value: &[u8]) {
+        self.shared.inner.lock().unwrap().before_acquire = Some((key.to_owned(), value.to_vec()));
+    }
+
+    /// How many sessions were created so far.
+    pub fn session_creates(&self) -> u64 {
+        self.shared.inner.lock().unwrap().session_creates
+    }
+
     /// The `X-Consul-Token` value of every request so far, in order (`None` when absent).
     pub fn tokens_seen(&self) -> Vec<Option<String>> {
         self.shared.inner.lock().unwrap().tokens.clone()

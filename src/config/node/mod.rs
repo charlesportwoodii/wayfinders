@@ -1,16 +1,18 @@
+mod acme;
 mod auth;
+mod cloudflare;
 mod consul;
 mod listener;
 mod listener_kind;
 mod log;
-mod tls_paths;
 
+pub use acme::AcmeConfig;
 pub use auth::AuthConfig;
+pub use cloudflare::CloudflareConfig;
 pub use consul::ConsulConfig;
 pub use listener::ListenerConfig;
 pub use listener_kind::ListenerKind;
 pub use log::LogConfig;
-pub use tls_paths::TlsPaths;
 
 use std::path::{Path, PathBuf};
 
@@ -21,7 +23,7 @@ use crate::errors::ConfigError;
 pub struct NodeConfig {
     pub node_name: String,
     pub listeners: Vec<ListenerConfig>,
-    pub tls: TlsPaths,
+    pub acme: Option<AcmeConfig>,
     pub auth: AuthConfig,
     pub consul: ConsulConfig,
     pub data_dir: PathBuf,
@@ -40,7 +42,7 @@ impl NodeConfig {
             &body,
             "node config",
             &["node_name", "data_dir"],
-            &["listener", "tls", "auth", "consul", "log"],
+            &["listener", "acme", "auth", "consul", "log"],
         )?;
 
         let mut listeners = Vec::new();
@@ -48,7 +50,7 @@ impl NodeConfig {
             listeners.push(ListenerConfig::parse(block)?);
         }
 
-        let tls = TlsPaths::parse(&body)?;
+        let acme = AcmeConfig::parse(&body)?;
         let auth = AuthConfig::parse(&body)?;
         let consul = ConsulConfig::parse(&body)?;
         let log = LogConfig::parse(&body)?;
@@ -56,7 +58,7 @@ impl NodeConfig {
         Ok(NodeConfig {
             node_name: HclReader::req_str(&body, "node_name")?,
             listeners,
-            tls,
+            acme,
             auth,
             consul,
             data_dir: HclReader::opt_str(&body, "data_dir")?

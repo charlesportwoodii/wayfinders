@@ -3,8 +3,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::time::Instant;
 
-use super::{OnChange, SyncOptions, SyncStatus};
-use crate::consul::{Client, TxnOp};
+use super::{OnChange, OnTls, SyncOptions, SyncStatus};
+use crate::consul::{Client, KvList, TxnOp};
 use crate::dns::SharedSnapshot;
 use crate::store::{Applier, LocalCopy, SeenMap};
 
@@ -18,11 +18,13 @@ pub(super) struct Run {
     local: LocalCopy,
     snapshot: SharedSnapshot,
     on_change: OnChange,
+    on_tls: OnTls,
     opts: SyncOptions,
     status: Arc<Mutex<SyncStatus>>,
 }
 
 impl Run {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         client: Client,
         prefix: String,
@@ -30,6 +32,7 @@ impl Run {
         local: LocalCopy,
         snapshot: SharedSnapshot,
         on_change: OnChange,
+        on_tls: OnTls,
         opts: SyncOptions,
     ) -> Run {
         Run {
@@ -39,6 +42,7 @@ impl Run {
             local,
             snapshot,
             on_change,
+            on_tls,
             opts,
             status: Arc::new(Mutex::new(SyncStatus::default())),
         }
@@ -62,6 +66,7 @@ impl Run {
         let mut index = 0u64;
         let mut sig: Option<u64> = None;
         let mut seen = SeenMap::new();
+        let mut tls_seen: Option<(u64, u64)> = None;
         let mut backoff = self.opts.backoff_start;
         let mut next_status = Instant::now() + self.opts.node_status_every;
         loop {
@@ -92,8 +97,10 @@ impl Run {
                 // Consul restarted or was restored: the old index means nothing. Read in full.
                 index = 0;
                 sig = None;
+                tls_seen = None;
                 continue;
             }
+            self.pass_tls(&list, &mut tls_seen);
             let new_sig = Applier::data_signature(&list, &self.prefix);
             let mut applied = false;
             let mut problems = None;
@@ -136,6 +143,24 @@ impl Run {
                 next_status = Instant::now() + self.opts.node_status_every;
             }
         }
+    }
+
+    /// Hand the TLS pair to `on_tls` when the modify index of either key differs from the last
+    /// pair handed over. Nothing happens until both keys exist.
+    fn pass_tls(&self, list: &KvList, seen: &mut Option<(u64, u64)>) {
+        let find = |name: &str| {
+            let key = format!("{}tls/{name}", self.prefix);
+            list.entries.iter().find(|e| e.key == key)
+        };
+        let (Some(cert), Some(key)) = (find("cert"), find("key")) else {
+            return;
+        };
+        let now = (cert.modify_index, key.modify_index);
+        if *seen == Some(now) {
+            return;
+        }
+        *seen = Some(now);
+        (self.on_tls)(&cert.value, &key.value);
     }
 
     /// Fire and forget: a slow or dead Consul must never hold up the sync loop.

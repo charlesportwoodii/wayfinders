@@ -98,9 +98,31 @@ All keys are under the prefix.
 | `history/<key>/<unix-ms>` | Earlier versions of a key |
 | `deleted/<zone>` | Tombstone for a deleted zone |
 | `nodes/<name>` | Each node's last-seen state |
+| `tls/cert`, `tls/key` | The shared certificate chain and key (PEM), used by every node |
+| `acme/account` | The ACME account credentials |
+| `acme/lock` | Held by a Consul session while one node renews the certificate |
+| `acme/backoff` | After a failed renewal: failure count and the earliest next attempt |
+| `acme/issued` | Which node issued the current certificate, and when |
 
-Wayfinder uses only KV, check-and-set, transactions and blocking queries. These work on Consul
-1.5 and later.
+Wayfinder uses KV, check-and-set, transactions (including `check-session`), blocking queries,
+and sessions with acquire/release. It needs Consul 2.x. The private key in `tls/key` and the
+account in `acme/account` are protected by Consul ACLs.
+
+### The shared certificate
+
+One certificate serves DoT, DoQ, DoH, DoH3 and the UI on every node. It lives in Consul and each
+node keeps the last good copy in `<data_dir>/tls/`. A node with an `acme` block in `node.hcl` can
+issue and renew it through Let's Encrypt DNS-01 with a Cloudflare API token: it checks a few
+seconds after start and then every 12 hours, and renews when less than a third of the lifetime
+is left. A Consul session lock makes sure one node renews at a time. There is no certbot.
+
+## Install
+
+- New Raspberry Pi node: `packaging/cloud-init/` holds a cloud-init template for Ubuntu 26.04
+  that installs the SSH CA, Consul and the latest Wayfinder release.
+- By hand: `docs/deploy.md`.
+- Releases: the "Create Release" workflow tags a version with semantic-release and attaches
+  `wayfinder-linux-arm64`, its `.sha256` and `wayfinder.service`.
 
 ## Commands
 

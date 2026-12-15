@@ -1,0 +1,180 @@
+name: Create Release
+
+# Manual. Order: tests, then semantic-release tags the version and makes a DRAFT release, then
+# the static aarch64 binary is built from the tag and uploaded, and only then is the release
+# published. A published release always has its binary.
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run: report the next version, make no tag and no release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: '24'
+  TARGET: aarch64-unknown-linux-musl
+
+jobs:
+  test:
+    name: Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Integration tests
+        run: cargo test --test integration
+
+  prepare-release:
+    name: Prepare Release
+    needs: test
+    runs-on: ubuntu-24.04
+    outputs:
+      new_release: ${{ steps.semantic.outputs.new_release_published }}
+      version: ${{ steps.semantic.outputs.new_release_version }}
+      tag: ${{ steps.semantic.outputs.new_release_git_tag }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Run semantic-release
+        id: semantic
+        uses: cycjimmy/semantic-release-action@v4
+        with:
+          dry_run: ${{ inputs.dry_run }}
+          extra_plugins: |
+            @semantic-release/changelog
+            @semantic-release/exec
+            @semantic-release/git
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Release summary
+        run: |
+          {
+            echo "## Semantic Release"
+            echo ""
+            if [ "${{ steps.semantic.outputs.new_release_published }}" = "true" ]; then
+              echo "Next version: **v${{ steps.semantic.outputs.new_release_version }}**"
+              echo ""
+              echo "Tag: \`${{ steps.semantic.outputs.new_release_git_tag }}\`"
+            else
+              echo "No new release needed based on commits."
+            fi
+            echo ""
+            echo "Dry run: ${{ inputs.dry_run }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build ${{ needs.prepare-release.outputs.tag }} (aarch64 musl)
+    needs: prepare-release
+    if: needs.prepare-release.outputs.new_release == 'true' && inputs.dry_run == false
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout the release tag
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare-release.outputs.tag }}
+
+      - name: Install clang and lld
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+
+      - name: Install the pinned toolchain and the target
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add "$TARGET"
+
+      - name: Build
+        run: cargo build --release --target "$TARGET"
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp "target/$TARGET/release/wayfinder" dist/wayfinder-linux-arm64
+          file dist/wayfinder-linux-arm64
+          file dist/wayfinder-linux-arm64 | grep -Eq 'ARM aarch64.*(statically|static-pie) linked'
+          cp packaging/wayfinder.service dist/wayfinder.service
+          cd dist
+          sha256sum wayfinder-linux-arm64 > wayfinder-linux-arm64.sha256
+          cat wayfinder-linux-arm64.sha256
+
+      - name: Keep the files for the upload job
+        uses: actions/upload-artifact@v4
+        with:
+          name: wayfinder-release
+          path: dist/*
+          if-no-files-found: error
+
+  upload-assets:
+    name: Upload and publish
+    needs: [prepare-release, build]
+    if: needs.prepare-release.outputs.new_release == 'true' && inputs.dry_run == false && needs.build.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download the build
+        uses: actions/download-artifact@v5
+        with:
+          name: wayfinder-release
+          path: dist
+
+      - name: Upload the assets to the draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" \
+            dist/wayfinder-linux-arm64 \
+            dist/wayfinder-linux-arm64.sha256 \
+            dist/wayfinder.service \
+            --clobber --repo "${{ github.repository }}"
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+          VERSION: ${{ needs.prepare-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "$VERSION" == *-* ]]; then
+            gh release edit "$TAG" --draft=false --prerelease --repo "${{ github.repository }}"
+          else
+            gh release edit "$TAG" --draft=false --latest --repo "${{ github.repository }}"
+          fi
+
+      - name: Summary
+        run: |
+          {
+            echo "## Release ${{ needs.prepare-release.outputs.tag }} published"
+            echo ""
+            echo "- \`wayfinder-linux-arm64\`"
+            echo "- \`wayfinder-linux-arm64.sha256\`"
+            echo "- \`wayfinder.service\`"
+          } >> "$GITHUB_STEP_SUMMARY"

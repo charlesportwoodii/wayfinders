@@ -1,7 +1,8 @@
 # Wayfinder node config (local file, never synced). Shape:
 #   node_name, data_dir            top-level attributes
 #   listener "<kind>" { addr }     repeatable; kind = udp, tcp, dot, doq, doh3, https
-#   tls { cert, key }              required; shared by all TLS/QUIC listeners and the UI
+#   acme { domains, email, directory, cloudflare { api_token } }
+#                                  optional; issues the shared certificate through DNS-01
 #   auth { username, password_hash }  required; argon2 hash
 #   consul { address, token, prefix } optional; defaults http://127.0.0.1:8500, none, "wayfinder/"
 #   log { level, query_log }       optional; defaults "info", false
@@ -37,10 +38,17 @@ listener "doh3" {
   addr = "0.0.0.0:443"
 }
 
-tls {
-  cert = "/etc/wayfinder/tls/example.test.crt"
-  key  = "/etc/wayfinder/tls/example.test.key"
-}
+# The certificate for DoT, DoQ, DoH3 and the UI is shared through Consul (tls/cert, tls/key) and
+# kept in <data_dir>/tls/. A node with this block can issue and renew it; without it, the node
+# only uses the shared one. directory defaults to Let's Encrypt production.
+# acme {
+#   domains   = ["dns.example.test"]
+#   email     = "admin@example.test"
+#   directory = "https://acme-v02.api.letsencrypt.org/directory"
+#   cloudflare {
+#     api_token = "REPLACE_ME_CLOUDFLARE_TOKEN"
+#   }
+# }
 
 auth {
   username      = "admin"

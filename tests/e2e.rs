@@ -4,6 +4,14 @@
 
 #[path = "support/e2e/mod.rs"]
 mod e2e;
+// Shared with the integration target, which uses the rest of its methods
+#[allow(dead_code)]
+#[path = "support/fake_acme/mod.rs"]
+mod fake_acme;
+// Shared with the integration target, which uses the rest of its methods
+#[allow(dead_code)]
+#[path = "support/fake_cloudflare/mod.rs"]
+mod fake_cloudflare;
 #[path = "support/fake_consul/mod.rs"]
 mod fake_consul;
 #[path = "support/test_dir.rs"]
@@ -12,7 +20,12 @@ mod test_dir;
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
-use e2e::{Consul, Node, Transport, ask, hidden, start_node, wait_all_transports, wait_for};
+use e2e::{
+    Consul, Node, Transport, ask, dot_leaf, hidden, start_acme_node, start_node,
+    wait_all_transports, wait_for,
+};
+use fake_acme::FakeAcme;
+use fake_cloudflare::FakeCloudflare;
 use tokio::time::Instant;
 
 /// How long an edit on one node may take to be served by the other.
@@ -142,6 +155,37 @@ async fn e2e_conflicting_edits_one_wins_other_told() {
         let got = ask(node, Transport::Udp, "www.example.test.").await;
         assert_eq!(got, Some(want), "winner was node {winner}, not {lose_ip}");
     }
+
+    a.running.shutdown().await;
+    b.running.shutdown().await;
+}
+
+#[tokio::test]
+async fn two_nodes_share_one_issued_certificate() {
+    let consul = Consul::start().await;
+    let cloudflare = FakeCloudflare::start(&["example.test"]).await;
+    let acme = FakeAcme::start(cloudflare.txt_lookup()).await;
+    let a = start_acme_node("node-a.example.test", consul.url(), &acme, &cloudflare).await;
+    let b = start_acme_node("node-b.example.test", consul.url(), &acme, &cloudflare).await;
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let leaf = loop {
+        let la = dot_leaf(&a, &acme.ca_der()).await;
+        let lb = dot_leaf(&b, &acme.ca_der()).await;
+        if let (Some(la), Some(lb)) = (la, lb)
+            && la == lb
+        {
+            break la;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "both nodes never served one issued certificate"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert!(!leaf.is_empty());
+    assert_eq!(acme.orders(), 1);
+    assert!(cloudflare.records().is_empty());
 
     a.running.shutdown().await;
     b.running.shutdown().await;

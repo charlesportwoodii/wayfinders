@@ -10,7 +10,7 @@ use hickory_proto::op::{Message, Query, ResponseCode};
 use hickory_proto::rr::{Name, RData, RecordType};
 use support::no_upstream::NoUpstream;
 use support::test_dir::TestDir;
-use wayfinder::config::{CacheConfig, SharedConfig, TlsPaths};
+use wayfinder::config::{CacheConfig, SharedConfig};
 use wayfinder::dns::{Engine, Snapshot};
 use wayfinder::http::{HttpApp, HttpServer};
 use wayfinder::overrides::Overrides;
@@ -78,13 +78,13 @@ async fn start() -> Fixture {
     RingProvider::install();
     let dir = TestDir::new();
     let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-    let paths = TlsPaths {
-        cert: dir.0.join("tls.crt"),
-        key: dir.0.join("tls.key"),
-    };
-    std::fs::write(&paths.cert, ck.cert.pem()).unwrap();
-    std::fs::write(&paths.key, ck.signing_key.serialize_pem()).unwrap();
-    let certs = CertStore::load(&paths).unwrap();
+    let certs = CertStore::empty();
+    certs
+        .install_pem(
+            ck.cert.pem().as_bytes(),
+            ck.signing_key.serialize_pem().as_bytes(),
+        )
+        .unwrap();
     let app = HttpApp::router(engine());
     let server = HttpServer::spawn((Ipv4Addr::LOCALHOST, 0).into(), app, certs)
         .await

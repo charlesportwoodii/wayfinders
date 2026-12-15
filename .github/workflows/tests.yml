@@ -1,0 +1,28 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Clippy and integration tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Integration tests
+        run: cargo test --test integration
+
+      - name: Version script tests
+        run: node --test .github/scripts/set-version.test.js

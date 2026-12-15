@@ -22,6 +22,11 @@ pub enum TxnOp {
         key: String,
         index: u64,
     },
+    /// Fails the whole transaction unless `session` holds the lock on `key`.
+    CheckSession {
+        key: String,
+        session: String,
+    },
 }
 
 impl TxnOp {
@@ -40,6 +45,9 @@ impl TxnOp {
             TxnOp::Delete { key } => json!({"KV": {"Verb": "delete", "Key": key}}),
             TxnOp::DeleteCas { key, index } => {
                 json!({"KV": {"Verb": "delete-cas", "Key": key, "Index": index}})
+            }
+            TxnOp::CheckSession { key, session } => {
+                json!({"KV": {"Verb": "check-session", "Key": key, "Session": session}})
             }
         }
     }

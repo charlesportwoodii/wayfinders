@@ -7,17 +7,18 @@ use std::time::{Duration, Instant};
 
 use hickory_proto::op::{Message, Query, ResponseCode};
 use hickory_proto::rr::{Name, RData, RecordType};
+use rustls::pki_types::pem::PemObject;
 use support::fake_consul::FakeConsul;
 use tokio::net::UdpSocket;
 use wayfinder::config::SharedConfig;
 use wayfinder::config::{
-    AuthConfig, ConsulConfig, ListenerConfig, ListenerKind, LogConfig, NodeConfig, TlsPaths,
+    AuthConfig, ConsulConfig, ListenerConfig, ListenerKind, LogConfig, NodeConfig,
 };
 use wayfinder::dns::Snapshot;
 use wayfinder::http::ui::Password;
 use wayfinder::overrides::Overrides;
 use wayfinder::run::{NodeRuntime, Running, TombstonePruner};
-use wayfinder::store::LocalCopy;
+use wayfinder::store::{LocalCopy, TlsCopy};
 
 const OVERRIDES: &str = "192.0.2.9 box.example.test\n";
 
@@ -42,15 +43,15 @@ impl Drop for TestDir {
     }
 }
 
-/// A node config on ephemeral loopback ports, with real cert files.
+/// A node config on ephemeral loopback ports, with a local TLS copy in its data dir.
 fn node(dir: &TestDir, consul: url::Url, https: bool) -> NodeConfig {
     let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-    let tls = TlsPaths {
-        cert: dir.0.join("tls.crt"),
-        key: dir.0.join("tls.key"),
-    };
-    std::fs::write(&tls.cert, ck.cert.pem()).unwrap();
-    std::fs::write(&tls.key, ck.signing_key.serialize_pem()).unwrap();
+    TlsCopy::new(&dir.0.join("data"))
+        .save(
+            ck.cert.pem().as_bytes(),
+            ck.signing_key.serialize_pem().as_bytes(),
+        )
+        .unwrap();
     let mut kinds = vec![ListenerKind::Udp, ListenerKind::Tcp];
     if https {
         kinds.push(ListenerKind::Https);
@@ -64,7 +65,7 @@ fn node(dir: &TestDir, consul: url::Url, https: bool) -> NodeConfig {
                 kind,
             })
             .collect(),
-        tls,
+        acme: None,
         auth: AuthConfig {
             username: "admin".into(),
             password_hash: Password::hash("correct horse battery staple").unwrap(),
@@ -316,4 +317,157 @@ async fn expired_tombstones_are_pruned_by_the_daily_task() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     task.abort();
+}
+
+#[tokio::test]
+async fn serves_https_from_local_tls_copy() {
+    let dir = TestDir::new();
+    let mut fake = FakeConsul::start().await;
+    fake.stop();
+    wayfinder::tls::RingProvider::install();
+    let cfg = node(&dir, fake.url(), true);
+    let (cert, _) = TlsCopy::new(&cfg.data_dir).load().unwrap().unwrap();
+    let der = rustls::pki_types::CertificateDer::from_pem_slice(&cert).unwrap();
+    let running = NodeRuntime::start(cfg).await.unwrap();
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(der.clone()).unwrap();
+    let client = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let tcp = tokio::net::TcpStream::connect(addr_of(&running, ListenerKind::Https))
+        .await
+        .unwrap();
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let tls = tokio_rustls::TlsConnector::from(std::sync::Arc::new(client))
+        .connect(name, tcp)
+        .await
+        .unwrap();
+    assert_eq!(tls.get_ref().1.peer_certificates().unwrap()[0], der);
+    running.shutdown().await;
+}
+
+/// A node config with no local TLS copy.
+fn node_without_tls(dir: &TestDir, consul: url::Url, https: bool) -> NodeConfig {
+    let cfg = node(dir, consul, https);
+    std::fs::remove_dir_all(cfg.data_dir.join("tls")).unwrap();
+    cfg
+}
+
+/// The leaf the HTTPS listener presents, trusting only `roots`; `Err` when the handshake fails.
+async fn https_leaf(
+    running: &Running,
+    roots: &[&rustls::pki_types::CertificateDer<'static>],
+) -> std::io::Result<rustls::pki_types::CertificateDer<'static>> {
+    let mut store = rustls::RootCertStore::empty();
+    for r in roots {
+        store.add((*r).clone()).unwrap();
+    }
+    let client = rustls::ClientConfig::builder()
+        .with_root_certificates(store)
+        .with_no_client_auth();
+    let tcp = tokio::net::TcpStream::connect(addr_of(running, ListenerKind::Https)).await?;
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let tls = tokio_rustls::TlsConnector::from(std::sync::Arc::new(client))
+        .connect(name, tcp)
+        .await?;
+    Ok(tls.get_ref().1.peer_certificates().unwrap()[0].clone())
+}
+
+#[tokio::test]
+async fn pair_in_consul_reaches_https_without_restart() {
+    let dir = TestDir::new();
+    let fake = FakeConsul::start().await;
+    wayfinder::tls::RingProvider::install();
+    let cfg = node_without_tls(&dir, fake.url(), true);
+    let data_dir = cfg.data_dir.clone();
+    let running = NodeRuntime::start(cfg).await.unwrap();
+
+    let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let der = ck.cert.der().clone();
+    assert!(https_leaf(&running, &[&der]).await.is_err());
+
+    let c = wayfinder::consul::Client::new(fake.url(), None);
+    let cert = ck.cert.pem();
+    let key = ck.signing_key.serialize_pem();
+    assert!(c.cas_put("wf/tls/key", key.as_bytes(), 0, 0).await.unwrap());
+    assert!(
+        c.cas_put("wf/tls/cert", cert.as_bytes(), 0, 0)
+            .await
+            .unwrap()
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(leaf) = https_leaf(&running, &[&der]).await {
+            assert_eq!(leaf, der);
+            break;
+        }
+        assert!(Instant::now() < deadline, "pair from consul not served");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let saved = TlsCopy::new(&data_dir).load().unwrap().unwrap();
+    assert_eq!(saved, (cert.into_bytes(), key.into_bytes()));
+    running.shutdown().await;
+}
+
+#[tokio::test]
+async fn bad_pair_in_consul_keeps_old_pair() {
+    let dir = TestDir::new();
+    let fake = FakeConsul::start().await;
+    wayfinder::tls::RingProvider::install();
+    let cfg = node(&dir, fake.url(), true);
+    let data_dir = cfg.data_dir.clone();
+    let (cert_a, key_a) = TlsCopy::new(&data_dir).load().unwrap().unwrap();
+    let der_a = rustls::pki_types::CertificateDer::from_pem_slice(&cert_a).unwrap();
+    let running = NodeRuntime::start(cfg).await.unwrap();
+    assert_eq!(https_leaf(&running, &[&der_a]).await.unwrap(), der_a);
+
+    // Cert B with key A
+    let b = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let c = wayfinder::consul::Client::new(fake.url(), None);
+    assert!(c.cas_put("wf/tls/key", &key_a, 0, 0).await.unwrap());
+    assert!(
+        c.cas_put("wf/tls/cert", b.cert.pem().as_bytes(), 0, 0)
+            .await
+            .unwrap()
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let der_b = b.cert.der().clone();
+    assert_eq!(
+        https_leaf(&running, &[&der_a, &der_b]).await.unwrap(),
+        der_a
+    );
+    assert_eq!(
+        TlsCopy::new(&data_dir).load().unwrap().unwrap(),
+        (cert_a, key_a)
+    );
+    running.shutdown().await;
+}
+
+#[tokio::test]
+async fn consul_down_without_tls_serves_plain_dns() {
+    let dir = TestDir::new();
+    let mut fake = FakeConsul::start().await;
+    let url = fake.url();
+    fake.stop();
+    wayfinder::tls::RingProvider::install();
+    let mut running = NodeRuntime::start(node_without_tls(&dir, url, true))
+        .await
+        .unwrap();
+    let reply = ask(
+        addr_of(&running, ListenerKind::Udp),
+        "box.example.test.",
+        RecordType::A,
+    )
+    .await;
+    assert_eq!(reply.metadata.id, 1);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), running.fatal())
+            .await
+            .is_err(),
+        "the node must keep running"
+    );
+    running.shutdown().await;
 }

@@ -1,7 +1,7 @@
 pub struct NodeCard {
     pub name: String,
     pub pill: &'static str,
-    pub state: &'static str,
+    pub state: String,
     pub sub: String,
     pub k1: &'static str,
     pub v1: String,

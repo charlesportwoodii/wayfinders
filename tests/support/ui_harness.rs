@@ -4,9 +4,7 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use hickory_proto::rr::Name;
 use reqwest::header::{CONTENT_TYPE, COOKIE, SET_COOKIE};
-use wayfinder::config::{
-    AuthConfig, CacheConfig, ListenerKind, Protocol, SharedConfig, TlsPaths, Upstream,
-};
+use wayfinder::config::{AuthConfig, CacheConfig, ListenerKind, Protocol, SharedConfig, Upstream};
 use wayfinder::consul::Client;
 use wayfinder::dns::{Engine, Snapshot, UpstreamPools};
 use wayfinder::http::ui::{AppState, Auth, Password, UiApp};
@@ -57,6 +55,8 @@ pub struct UiHarness {
     pub client: Client,
     pub writer: Writer,
     pub pools: Arc<UpstreamPools>,
+    /// What the Status page reports as this node's certificate.
+    pub certs: Arc<CertStore>,
     pub cookie: String,
     pub csrf: String,
 }
@@ -116,13 +116,13 @@ impl UiHarness {
         RingProvider::install();
         let dir = TestDir::new();
         let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-        let paths = TlsPaths {
-            cert: dir.0.join("tls.crt"),
-            key: dir.0.join("tls.key"),
-        };
-        std::fs::write(&paths.cert, ck.cert.pem()).unwrap();
-        std::fs::write(&paths.key, ck.signing_key.serialize_pem()).unwrap();
-        let certs = CertStore::load(&paths).unwrap();
+        let certs = CertStore::empty();
+        certs
+            .install_pem(
+                ck.cert.pem().as_bytes(),
+                ck.signing_key.serialize_pem().as_bytes(),
+            )
+            .unwrap();
 
         let snapshot = Arc::new(ArcSwap::from_pointee(Snapshot {
             overrides: Default::default(),
@@ -134,6 +134,7 @@ impl UiHarness {
         let client = Client::new(consul.url(), None);
         let writer = Writer::new(client.clone(), PREFIX.into());
         let pools = UpstreamPools::new(&shared);
+        let status_certs = CertStore::empty();
         let state = AppState {
             writer: Arc::new(writer.clone()),
             snapshot: snapshot.clone(),
@@ -144,6 +145,7 @@ impl UiHarness {
                 LocalCopy::new(dir.0.join("local")),
                 snapshot,
                 Arc::new(|_| {}),
+                Arc::new(|_: &[u8], _: &[u8]| {}),
             )),
             pools: pools.clone(),
             auth: Arc::new(
@@ -155,6 +157,8 @@ impl UiHarness {
             ),
             node_name: "node-a.example.test".into(),
             listeners: vec![(ListenerKind::Udp, ([127, 0, 0, 1], 5353).into())],
+            certs: status_certs.clone(),
+            acme: None,
         };
         let app = HttpApp::router(engine).merge(UiApp::router(state));
         let server = HttpServer::spawn((Ipv4Addr::LOCALHOST, 0).into(), app, certs)
@@ -176,6 +180,7 @@ impl UiHarness {
             client,
             writer,
             pools,
+            certs: status_certs,
             cookie: String::new(),
             csrf: String::new(),
         }

@@ -7,10 +7,10 @@ pub enum TlsError {
         path: PathBuf,
         source: std::io::Error,
     },
-    #[error("bad certificate file `{}`: {message}", path.display())]
-    Cert { path: PathBuf, message: String },
-    #[error("bad key file `{}`: {message}", path.display())]
-    Key { path: PathBuf, message: String },
+    #[error("bad certificate: {0}")]
+    Cert(String),
+    #[error("bad key: {0}")]
+    Key(String),
     #[error("certificate and key do not work together: {0}")]
     Pair(rustls::Error),
 }

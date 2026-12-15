@@ -1,0 +1,220 @@
+#cloud-config
+# Wayfinder node for Ubuntu 26.04 Server on a Raspberry Pi (NoCloud: /boot/firmware/user-data).
+# Copy this file, replace every REPLACE_ME_* value (see README.md next to it), and write the copy
+# to the boot partition as `user-data`. Never commit a filled copy. Networking is left to DHCP:
+# there is no network-config.
+
+hostname: REPLACE_ME_HOSTNAME
+fqdn: REPLACE_ME_FQDN
+prefer_fqdn_over_hostname: false
+timezone: Etc/UTC
+
+package_update: true
+package_upgrade: true
+packages:
+  - zsh
+  - curl
+  - gnupg
+  - ca-certificates
+
+ssh_pwauth: false
+disable_root: true
+
+# No "default" entry, so the ubuntu user is not created. Login is by SSH certificate only.
+users:
+  - name: REPLACE_ME_USER
+    gecos: Node administrator
+    groups: [sudo]
+    shell: /usr/bin/zsh
+    lock_passwd: true
+  - name: wayfinder
+    system: true
+    shell: /usr/sbin/nologin
+    no_create_home: true
+
+write_files:
+  # Sudo without a password until the administrator sets one (sudo passwd REPLACE_ME_USER);
+  # then delete this file.
+  - path: /etc/sudoers.d/90-node-admin
+    owner: root:root
+    permissions: '0440'
+    content: |
+      REPLACE_ME_USER ALL=(ALL) NOPASSWD:ALL
+
+  # The SSH user CA public key, one line.
+  - path: /etc/ssh/user_ca.pub
+    owner: root:root
+    permissions: '0644'
+    content: |
+      REPLACE_ME_SSH_CA_PUBKEY
+
+  # Installed into /etc/ssh/sshd_config.d/ only if `sshd -t` accepts it.
+  - path: /root/node-setup/10-wayfinder-node.conf
+    owner: root:root
+    permissions: '0600'
+    content: |
+      TrustedUserCAKeys /etc/ssh/user_ca.pub
+      AuthorizedKeysFile none
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      PermitRootLogin no
+      KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512
+
+  # The existing Consul agent config, pasted as is (indent it to this block).
+  # Installed as /etc/consul.d/consul.hcl, mode 640, owner consul.
+  - path: /root/node-setup/consul.hcl
+    owner: root:root
+    permissions: '0600'
+    content: |
+      REPLACE_ME_CONSUL_HCL
+
+  # Installed as /etc/wayfinder/node.hcl, mode 640, root:wayfinder.
+  - path: /root/node-setup/node.hcl
+    owner: root:root
+    permissions: '0600'
+    content: |
+      node_name = "REPLACE_ME_FQDN"
+      data_dir  = "/var/lib/wayfinder"
+
+      listener "udp" {
+        addr = "0.0.0.0:53"
+      }
+      listener "tcp" {
+        addr = "0.0.0.0:53"
+      }
+      listener "dot" {
+        addr = "0.0.0.0:853"
+      }
+      listener "doq" {
+        addr = "0.0.0.0:853"
+      }
+      listener "https" {
+        addr = "0.0.0.0:443"
+      }
+      listener "doh3" {
+        addr = "0.0.0.0:443"
+      }
+
+      acme {
+        domains = ["REPLACE_ME_ACME_DOMAIN"]
+        email   = "REPLACE_ME_ACME_EMAIL"
+        cloudflare {
+          api_token = "REPLACE_ME_CLOUDFLARE_TOKEN"
+        }
+      }
+
+      auth {
+        username      = "admin"
+        password_hash = "REPLACE_ME_UI_PASSWORD_HASH"
+      }
+
+      consul {
+        address = "http://127.0.0.1:8500"
+        token   = "REPLACE_ME_CONSUL_TOKEN"
+        prefix  = "wayfinder/"
+      }
+
+      log {
+        level     = "info"
+        query_log = false
+      }
+
+  # systemd-resolved's stub listener holds 127.0.0.53:53, which clashes with Wayfinder on
+  # 0.0.0.0:53. The host resolves through the network's DNS servers, not through Wayfinder.
+  - path: /etc/systemd/resolved.conf.d/10-wayfinder.conf
+    owner: root:root
+    permissions: '0644'
+    content: |
+      [Resolve]
+      DNSStubListener=no
+
+  - path: /root/node-setup/setup.sh
+    owner: root:root
+    permissions: '0700'
+    content: |
+      #!/bin/bash
+      # First-boot setup of a Wayfinder node. Stops at the first failure.
+      set -euo pipefail
+
+      # "latest", or a release tag such as v1.2.3
+      WAYFINDER_VERSION="latest"
+      WAYFINDER_REPO="REPLACE_ME_GITHUB_REPO"
+      STAGE=/root/node-setup
+      export DEBIAN_FRONTEND=noninteractive
+
+      # The boot partition keeps no secrets, whether setup ends well or not. user-data stays as an
+      # empty #cloud-config, so the NoCloud seed and its instance-id are unchanged at the next
+      # boot (no new host keys, no default user). cloud-init's own copy stays in /var/lib/cloud.
+      scrub() {
+        rm -rf "$STAGE"
+        if [ -f /boot/firmware/user-data ]; then
+          printf '#cloud-config\n' > /boot/firmware/user-data
+        fi
+      }
+      trap scrub EXIT
+
+      echo "== sudoers"
+      visudo -cf /etc/sudoers.d/90-node-admin
+
+      echo "== ssh: CA-only login, post-quantum key exchange"
+      install -o root -g root -m 0644 "$STAGE/10-wayfinder-node.conf" /etc/ssh/sshd_config.d/10-wayfinder-node.conf
+      if ! sshd -t; then
+        rm -f /etc/ssh/sshd_config.d/10-wayfinder-node.conf
+        echo "sshd -t refused the new config; the old config stays" >&2
+        exit 1
+      fi
+      systemctl restart ssh
+
+      echo "== systemd-resolved: no stub listener"
+      ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf
+      systemctl restart systemd-resolved
+
+      echo "== consul"
+      curl -fsSL https://apt.releases.hashicorp.com/gpg \
+        | gpg --batch --yes --dearmor -o /usr/share/keyrings/hashicorp-archive-keyring.gpg
+      codename="$(. /etc/os-release && echo "$VERSION_CODENAME")"
+      suite=""
+      # This release's suite, else the newest one HashiCorp publishes.
+      for s in "$codename" questing plucky noble; do
+        if curl -fsI "https://apt.releases.hashicorp.com/dists/$s/Release" > /dev/null; then
+          suite="$s"
+          break
+        fi
+      done
+      if [ -z "$suite" ]; then
+        echo "no HashiCorp apt suite found" >&2
+        exit 1
+      fi
+      echo "deb [signed-by=/usr/share/keyrings/hashicorp-archive-keyring.gpg] https://apt.releases.hashicorp.com $suite main" \
+        > /etc/apt/sources.list.d/hashicorp.list
+      apt-get update
+      apt-get install -y -o Dpkg::Options::=--force-confold consul
+      install -o consul -g consul -m 0640 "$STAGE/consul.hcl" /etc/consul.d/consul.hcl
+      systemctl enable consul
+      systemctl restart consul
+
+      echo "== wayfinder"
+      if [ "$WAYFINDER_VERSION" = "latest" ]; then
+        base="https://github.com/$WAYFINDER_REPO/releases/latest/download"
+      else
+        base="https://github.com/$WAYFINDER_REPO/releases/download/$WAYFINDER_VERSION"
+      fi
+      dl="$(mktemp -d)"
+      for f in wayfinder-linux-arm64 wayfinder-linux-arm64.sha256 wayfinder.service; do
+        curl -fsSL -o "$dl/$f" "$base/$f"
+      done
+      # A hash mismatch stops here, and nothing is installed.
+      (cd "$dl" && sha256sum -c wayfinder-linux-arm64.sha256)
+      install -o root -g root -m 0755 "$dl/wayfinder-linux-arm64" /usr/local/bin/wayfinder
+      install -o root -g root -m 0644 "$dl/wayfinder.service" /etc/systemd/system/wayfinder.service
+      install -d -o root -g wayfinder -m 0750 /etc/wayfinder
+      install -o root -g wayfinder -m 0640 "$STAGE/node.hcl" /etc/wayfinder/node.hcl
+      rm -rf "$dl"
+      systemctl daemon-reload
+      systemctl enable wayfinder
+      systemctl restart wayfinder
+
+      echo "== node setup done"
+
+runcmd:
+  - [bash, /root/node-setup/setup.sh]

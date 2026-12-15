@@ -1,7 +1,7 @@
 [Unit]
 Description=Wayfinder DNS server and manager
-Wants=network-online.target
-After=network-online.target
+Wants=network-online.target consul.service
+After=network-online.target consul.service
 StartLimitIntervalSec=0
 
 [Service]
@@ -15,11 +15,8 @@ RestartSec=2
 # Port 53, 853 and 443 are below 1024.
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
-# /var/lib/wayfinder, owned by the wayfinder user.
+# /var/lib/wayfinder, owned by the wayfinder user; it also holds the local TLS copy.
 StateDirectory=wayfinder
-# The certificate files must be readable by the wayfinder user. Add a group that can read
-# them (for example the group that owns /etc/letsencrypt), then list it here.
-# SupplementaryGroups=ssl-cert
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true

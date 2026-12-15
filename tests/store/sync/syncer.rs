@@ -1,7 +1,7 @@
 use crate::support;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
@@ -10,7 +10,7 @@ use wayfinder::config::SharedConfig;
 use wayfinder::consul::Client;
 use wayfinder::dns::{SharedSnapshot, Snapshot};
 use wayfinder::overrides::Overrides;
-use wayfinder::store::{LocalCopy, SyncHandle, SyncOptions, Syncer};
+use wayfinder::store::{LocalCopy, OnTls, SyncHandle, SyncOptions, Syncer};
 use wayfinder::zone::Zone;
 
 // Waits for state that setup must reach. A loaded run can stall a task for seconds, and
@@ -53,6 +53,16 @@ fn start(
     snap: &SharedSnapshot,
     changes: Arc<AtomicUsize>,
 ) -> SyncHandle {
+    start_tls(url, dir, snap, changes, Arc::new(|_: &[u8], _: &[u8]| {}))
+}
+
+fn start_tls(
+    url: url::Url,
+    dir: &std::path::Path,
+    snap: &SharedSnapshot,
+    changes: Arc<AtomicUsize>,
+    on_tls: OnTls,
+) -> SyncHandle {
     Syncer::spawn_with(
         Client::new(url, None),
         PREFIX.into(),
@@ -62,6 +72,7 @@ fn start(
         Arc::new(move |_| {
             changes.fetch_add(1, Ordering::SeqCst);
         }),
+        on_tls,
         fast(),
     )
 }
@@ -316,4 +327,83 @@ fn unsafe_zone_name_does_not_stop_save() {
     let loaded = local.load().unwrap().unwrap();
     assert_eq!(loaded.zones.len(), 1);
     assert!(!loaded.overrides.is_empty());
+}
+
+type TlsCalls = Arc<Mutex<Vec<(Vec<u8>, Vec<u8>)>>>;
+
+fn tls_recorder() -> (TlsCalls, OnTls) {
+    let calls: TlsCalls = Arc::new(Mutex::new(Vec::new()));
+    let c = calls.clone();
+    let on_tls: OnTls = Arc::new(move |cert: &[u8], key: &[u8]| {
+        c.lock().unwrap().push((cert.to_vec(), key.to_vec()));
+    });
+    (calls, on_tls)
+}
+
+#[tokio::test]
+async fn tls_keys_reach_on_tls_once_per_change() {
+    let fake = FakeConsul::start().await;
+    let c = Client::new(fake.url(), None);
+    let dir = tempdir("tls-on-tls");
+    let snap = empty_snapshot();
+    let changes = Arc::new(AtomicUsize::new(0));
+    let (calls, on_tls) = tls_recorder();
+    let h = start_tls(fake.url(), &dir, &snap, changes.clone(), on_tls);
+
+    // Only the cert: nothing fires until both keys exist
+    assert!(c.cas_put("wf/tls/cert", b"cert-1", 0, 0).await.unwrap());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(calls.lock().unwrap().is_empty());
+
+    assert!(c.cas_put("wf/tls/key", b"key-1", 0, 0).await.unwrap());
+    until("on_tls fires", SETUP_LIMIT, || {
+        calls.lock().unwrap().len() == 1
+    })
+    .await;
+    assert_eq!(
+        calls.lock().unwrap()[0],
+        (b"cert-1".to_vec(), b"key-1".to_vec())
+    );
+
+    // An unrelated change does not fire it again
+    seed(&c, 3).await;
+    until("zone applied", SETUP_LIMIT, || {
+        zone_records(&snap).is_some()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(calls.lock().unwrap().len(), 1);
+
+    // A new cert fires it once more
+    let idx = c.get("wf/tls/cert").await.unwrap().unwrap().modify_index;
+    assert!(c.cas_put("wf/tls/cert", b"cert-2", 0, idx).await.unwrap());
+    until("second on_tls", SETUP_LIMIT, || {
+        calls.lock().unwrap().len() == 2
+    })
+    .await;
+    assert_eq!(calls.lock().unwrap()[1].0, b"cert-2".to_vec());
+    h.stop();
+}
+
+#[tokio::test]
+async fn acme_keys_do_not_reapply_snapshot() {
+    let fake = FakeConsul::start().await;
+    let c = Client::new(fake.url(), None);
+    let dir = tempdir("tls-acme-keys");
+    let snap = empty_snapshot();
+    seed(&c, 2).await;
+    let changes = Arc::new(AtomicUsize::new(0));
+    let h = start(fake.url(), &dir, &snap, changes.clone());
+    until("first sync", SETUP_LIMIT, || zone_records(&snap) == Some(2)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = changes.load(Ordering::SeqCst);
+    assert_eq!(before, 1);
+    let applied = Arc::as_ptr(&snap.load_full());
+
+    assert!(c.cas_put("wf/acme/lock", b"node-b", 0, 0).await.unwrap());
+    assert!(c.cas_put("wf/acme/backoff", b"{}", 0, 0).await.unwrap());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(changes.load(Ordering::SeqCst), before);
+    assert_eq!(Arc::as_ptr(&snap.load_full()), applied);
+    h.stop();
 }

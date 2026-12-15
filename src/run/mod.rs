@@ -1,10 +1,11 @@
 //! `wayfinder run`: wires every part together and keeps DNS up whatever else fails.
 //!
 //! Start order: load the local copy into the snapshot (DNS can answer at once), start the DNS
-//! listeners, bind the HTTPS ports, then start the syncer, the upstream health probe and the
-//! certificate watcher, and last serve HTTPS. A Consul outage never stops a listener.
+//! listeners, bind the HTTPS ports, then start the syncer and the upstream health probe, and
+//! last serve HTTPS. A Consul outage never stops a listener.
 
 mod running;
+mod runtime_urls;
 mod stop_signal;
 mod tasks;
 mod tombstone_pruner;
@@ -14,6 +15,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 
+use crate::acme::{AcmeHttp, AcmeIssuer, AcmeService, AcmeStatus, CloudflareDns, Propagation};
 use crate::config::SharedConfig;
 use crate::config::{ListenerKind, NodeConfig};
 use crate::consul::Client;
@@ -27,9 +29,10 @@ use crate::http::{HttpApp, HttpServer};
 use crate::logging::LogSetup;
 use crate::overrides::Overrides;
 use crate::store::Writer;
-use crate::store::{LocalCopy, Syncer};
+use crate::store::{LocalCopy, OnTls, Syncer, TlsCopy};
 use crate::tls::CertStore;
 pub use running::Running;
+pub use runtime_urls::RuntimeUrls;
 use stop_signal::StopSignal;
 use tasks::Tasks;
 pub use tombstone_pruner::TombstonePruner;
@@ -39,8 +42,6 @@ const HEALTH_EVERY: Duration = Duration::from_secs(5);
 /// Tombstones are pruned once a day, the first time a minute after startup.
 const PRUNE_FIRST: Duration = Duration::from_secs(60);
 const PRUNE_EVERY: Duration = Duration::from_secs(86_400);
-/// How often the certificate files are checked for a new pair.
-const CERT_CHECK_EVERY: Duration = Duration::from_secs(30);
 
 pub struct NodeRuntime;
 
@@ -53,12 +54,86 @@ impl NodeRuntime {
         }
     }
 
+    /// Serve a pair from Consul and keep it on disk. A bad pair changes nothing.
+    fn on_tls(certs: Arc<CertStore>, copy: TlsCopy) -> OnTls {
+        Arc::new(
+            move |cert: &[u8], key: &[u8]| match certs.install_pem(cert, key) {
+                Ok(info) => {
+                    curia::info!("certificate from consul loaded", { "names": info.names.join(", ") });
+                    if let Err(e) = copy.save(cert, key) {
+                        curia::warn!("local TLS copy not saved", { "error": e.to_string() });
+                    }
+                }
+                Err(e) => {
+                    curia::warn!("certificate from consul not loaded", { "error": e.to_string() });
+                }
+            },
+        )
+    }
+
     /// Start every part of the node. Returns when the listeners are bound.
     pub async fn start(cfg: NodeConfig) -> Result<Running, RunError> {
+        Self::start_with(cfg, RuntimeUrls::default()).await
+    }
+
+    /// The ACME service, when the node has an `acme` block.
+    fn acme_service(
+        cfg: &NodeConfig,
+        client: &Client,
+        urls: &RuntimeUrls,
+    ) -> Option<(AcmeService, Arc<AcmeStatus>)> {
+        let acme = cfg.acme.as_ref()?;
+        let http = reqwest::Client::new();
+        let issuer = AcmeIssuer::new(
+            client.clone(),
+            cfg.consul.prefix.clone(),
+            acme.email.clone(),
+            acme.directory.clone(),
+            CloudflareDns::new(
+                http.clone(),
+                urls.cloudflare_api.clone(),
+                acme.cloudflare.api_token.clone(),
+            ),
+            Propagation::new(
+                http,
+                urls.doh.clone(),
+                urls.timing.propagation_timeout,
+                urls.timing.propagation_every,
+            ),
+            AcmeHttp::new(urls.acme_roots.clone()),
+        );
+        let status = AcmeStatus::new_shared();
+        let service = AcmeService::new(
+            client.clone(),
+            cfg.consul.prefix.clone(),
+            cfg.node_name.clone(),
+            acme.domains.clone(),
+            Arc::new(issuer),
+            urls.timing.clone(),
+            status.clone(),
+        );
+        Some((service, status))
+    }
+
+    /// `start` with the ACME endpoints and timings given.
+    pub async fn start_with(cfg: NodeConfig, urls: RuntimeUrls) -> Result<Running, RunError> {
         crate::tls::RingProvider::install();
         // A bad password hash is a config mistake: stop before anything is bound.
         let auth = Arc::new(Auth::new(&cfg.auth)?);
-        let certs = CertStore::load(&cfg.tls)?;
+        // TLS serves the last good pair from disk until Consul sends one.
+        let certs = CertStore::empty();
+        let tls_copy = TlsCopy::new(&cfg.data_dir);
+        match tls_copy.load() {
+            Ok(Some((cert, key))) => {
+                if let Err(e) = certs.install_pem(&cert, &key) {
+                    curia::warn!("local TLS copy not loaded", { "error": e.to_string() });
+                }
+            }
+            Ok(None) => {
+                curia::info!("no local TLS copy; TLS handshakes fail until a certificate arrives")
+            }
+            Err(e) => curia::warn!("local TLS copy not read", { "error": e.to_string() }),
+        }
 
         // DNS answers from the local copy before Consul is asked anything.
         let local = LocalCopy::new(cfg.data_dir.clone());
@@ -114,8 +189,9 @@ impl NodeRuntime {
             local,
             snapshot.clone(),
             Arc::new(move |s: &Snapshot| on_change_pools.reconfigure(&s.shared)),
+            Self::on_tls(certs.clone(), tls_copy),
         ));
-        let writer = Writer::new(client, cfg.consul.prefix.clone());
+        let writer = Writer::new(client.clone(), cfg.consul.prefix.clone());
         tasks.tasks.push(tokio::spawn(TombstonePruner::run(
             writer.clone(),
             PRUNE_FIRST,
@@ -123,7 +199,13 @@ impl NodeRuntime {
         )));
         tasks.sync = Some(sync.clone());
         tasks.tasks.push(pools.spawn_health(HEALTH_EVERY));
-        tasks.tasks.push(certs.spawn_watch(CERT_CHECK_EVERY));
+        let acme = match Self::acme_service(&cfg, &client, &urls) {
+            Some((service, status)) => {
+                tasks.tasks.push(service.spawn());
+                Some(status)
+            }
+            None => None,
+        };
 
         if !https.is_empty() {
             let state = AppState {
@@ -134,6 +216,8 @@ impl NodeRuntime {
                 auth,
                 node_name: cfg.node_name.clone(),
                 listeners: addrs.clone(),
+                certs: certs.clone(),
+                acme,
             };
             let app = HttpApp::router(engine).merge(UiApp::router(state));
             for tcp in https {

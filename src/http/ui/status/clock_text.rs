@@ -10,6 +10,18 @@ impl ClockText {
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
     }
 
+    /// A UTC date as `2026-04-01`.
+    pub fn day(t: SystemTime) -> String {
+        use chrono::Datelike;
+        let secs = t
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        match chrono::DateTime::from_timestamp(secs, 0) {
+            Some(d) => format!("{:04}-{:02}-{:02}", d.year(), d.month(), d.day()),
+            None => "Unknown".into(),
+        }
+    }
+
     /// An age in milliseconds as `12 s ago`, `3 min ago`, `2 h ago` or `1 d ago`.
     pub fn ago(ms: u64) -> String {
         let s = ms / 1000;

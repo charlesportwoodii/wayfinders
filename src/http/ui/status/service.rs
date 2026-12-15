@@ -1,10 +1,11 @@
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::http::StatusCode;
 use axum::response::Response;
 
 use super::view::{ListenerRow, NodeCard, StatusView, UpRow};
 use super::{ClockText, NodeStatus};
+use crate::acme::RenewalWindow;
 use crate::http::ui::{Authed, PageRenderer, Shared, Shell};
 
 pub struct StatusPageService {
@@ -18,6 +19,53 @@ impl StatusPageService {
 
     pub fn new(state: Shared) -> StatusPageService {
         StatusPageService { state }
+    }
+
+    /// The shared certificate this node serves, who issued it, and the last renewal error.
+    async fn certificate_card(&self) -> NodeCard {
+        let now = SystemTime::now();
+        let info = self.state.certs.info();
+        let acme = self.state.writer.list("acme/").await.unwrap_or_default();
+        let read = |name: &str| {
+            acme.iter()
+                .find(|(k, _)| k == name)
+                .and_then(|(_, v)| serde_json::from_slice::<serde_json::Value>(v).ok())
+        };
+        let issued_by = read("acme/issued")
+            .and_then(|v| v["node"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| "Unknown".into());
+        let last_error = read("acme/backoff")
+            .and_then(|v| v["last_error"].as_str().map(str::to_owned))
+            .or_else(|| self.state.acme.as_ref().and_then(|s| s.last_error()));
+        let expired = info.as_ref().is_some_and(|i| i.not_after <= now);
+        let (pill, state) = match (&info, last_error) {
+            (None, Some(e)) => ("pill bad", format!("No certificate. Renewal failed: {e}")),
+            (None, None) => ("pill bad", "No certificate".to_string()),
+            (Some(_), Some(e)) if expired => ("pill bad", format!("Expired. Renewal failed: {e}")),
+            (Some(_), None) if expired => ("pill bad", "Expired".to_string()),
+            (Some(_), Some(e)) => ("pill warn", format!("Renewal failed: {e}")),
+            (Some(i), None) if RenewalWindow::is_due(Some(i), now) => {
+                ("pill warn", "Renewal due".to_string())
+            }
+            (Some(_), None) => ("pill ok", "Valid".to_string()),
+        };
+        NodeCard {
+            name: "Certificate".into(),
+            pill,
+            state,
+            sub: info
+                .as_ref()
+                .filter(|i| !i.names.is_empty())
+                .map_or("None yet".into(), |i| i.names.join(", ")),
+            k1: "Expires",
+            v1: match &info {
+                None => "None".into(),
+                Some(_) if expired => "Expired".into(),
+                Some(i) => ClockText::day(i.not_after),
+            },
+            k2: "Issued by",
+            v2: issued_by,
+        }
     }
 
     pub async fn show(&self, authed: &Authed) -> Response {
@@ -36,7 +84,8 @@ impl StatusPageService {
                 (_, true) => "Needs attention",
                 (true, false) => "In sync",
                 (false, false) => "Consul unreachable",
-            },
+            }
+            .into(),
             sub: format!("Version {}", env!("CARGO_PKG_VERSION")),
             k1: "Applied index",
             v1: status.index.to_string(),
@@ -48,6 +97,7 @@ impl StatusPageService {
                     ClockText::ago(now.saturating_sub(u64::try_from(d.as_millis()).unwrap_or(0)))
                 }),
         }];
+        nodes.push(self.certificate_card().await);
 
         let mut peers_note = String::new();
         match st.writer.list("nodes/").await {
@@ -71,7 +121,7 @@ impl StatusPageService {
                     NodeCard {
                         name,
                         pill: if quiet { "pill warn" } else { "pill ok" },
-                        state: if quiet { "Quiet" } else { "Reporting" },
+                        state: if quiet { "Quiet" } else { "Reporting" }.into(),
                         sub: format!("Version {}", s.version),
                         k1: "Applied index",
                         v1: s.applied_index.to_string(),
@@ -95,7 +145,8 @@ impl StatusPageService {
                 "Reachable"
             } else {
                 "Unreachable"
-            },
+            }
+            .into(),
             sub: "Shared store for both nodes".into(),
             k1: "Change feed",
             v1: if status.consul_ok {

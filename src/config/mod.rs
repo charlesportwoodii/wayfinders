@@ -6,6 +6,7 @@ mod shared;
 
 pub(crate) use hcl_reader::HclReader;
 pub use node::{
-    AuthConfig, ConsulConfig, ListenerConfig, ListenerKind, LogConfig, NodeConfig, TlsPaths,
+    AcmeConfig, AuthConfig, CloudflareConfig, ConsulConfig, ListenerConfig, ListenerKind,
+    LogConfig, NodeConfig,
 };
 pub use shared::{CacheConfig, ForwardZone, Protocol, SharedConfig, Upstream};

@@ -15,19 +15,17 @@ use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
 use support::no_upstream::NoUpstream;
 use support::pem::Pem;
-use support::test_dir::TestDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio_rustls::TlsConnector;
 use wayfinder::config::{CacheConfig, SharedConfig};
-use wayfinder::config::{ListenerConfig, ListenerKind, TlsPaths};
+use wayfinder::config::{ListenerConfig, ListenerKind};
 use wayfinder::dns::DnsServer;
 use wayfinder::dns::{Engine, Snapshot};
 use wayfinder::overrides::Overrides;
 use wayfinder::tls::{CertStore, RingProvider};
 use wayfinder::zone::Zone;
 
-const POLL: Duration = Duration::from_millis(100);
 const DEADLINE: Duration = Duration::from_secs(10);
 
 fn n(s: &str) -> Name {
@@ -77,8 +75,6 @@ fn gen_cert() -> Pem {
 }
 
 struct Fixture {
-    _dir: TestDir,
-    paths: TlsPaths,
     store: Arc<CertStore>,
     server: DnsServer,
 }
@@ -94,20 +90,21 @@ impl Fixture {
     }
 }
 
-fn write_pair(paths: &TlsPaths, pem: &Pem) {
-    std::fs::write(&paths.cert, &pem.cert).unwrap();
-    std::fs::write(&paths.key, &pem.key).unwrap();
+fn install(store: &CertStore, pem: &Pem) {
+    store
+        .install_pem(pem.cert.as_bytes(), pem.key.as_bytes())
+        .unwrap();
 }
 
 async fn start(first: &Pem, kinds: &[ListenerKind]) -> Fixture {
+    let fx = start_empty(kinds).await;
+    install(&fx.store, first);
+    fx
+}
+
+async fn start_empty(kinds: &[ListenerKind]) -> Fixture {
     RingProvider::install();
-    let dir = TestDir::new();
-    let paths = TlsPaths {
-        cert: dir.0.join("tls.crt"),
-        key: dir.0.join("tls.key"),
-    };
-    write_pair(&paths, first);
-    let store = CertStore::load(&paths).unwrap();
+    let store = CertStore::empty();
     let listeners: Vec<ListenerConfig> = kinds
         .iter()
         .map(|k| ListenerConfig {
@@ -118,12 +115,7 @@ async fn start(first: &Pem, kinds: &[ListenerKind]) -> Fixture {
     let server = DnsServer::spawn(engine(), &listeners, store.clone())
         .await
         .unwrap();
-    Fixture {
-        _dir: dir,
-        paths,
-        store,
-        server,
-    }
+    Fixture { store, server }
 }
 
 fn client_config(trusted: &[&Pem]) -> ClientConfig {
@@ -195,31 +187,22 @@ async fn dot_exchange(
     cfg: ClientConfig,
     m: &Message,
 ) -> (CertificateDer<'static>, Message) {
+    dot_try(addr, cfg, m).await.unwrap()
+}
+
+/// One DoT exchange; `Err` when the TLS handshake fails.
+async fn dot_try(
+    addr: SocketAddr,
+    cfg: ClientConfig,
+    m: &Message,
+) -> std::io::Result<(CertificateDer<'static>, Message)> {
     let tcp = TcpStream::connect(addr).await.unwrap();
     let name = ServerName::try_from("localhost").unwrap();
-    let mut tls = TlsConnector::from(Arc::new(cfg))
-        .connect(name, tcp)
-        .await
-        .unwrap();
+    let mut tls = TlsConnector::from(Arc::new(cfg)).connect(name, tcp).await?;
     let leaf = tls.get_ref().1.peer_certificates().unwrap()[0]
         .clone()
         .into_owned();
-    (leaf, framed_exchange(&mut tls, m).await)
-}
-
-/// Retry `f` every poll tick until it returns `Some`, or fail after the deadline.
-async fn eventually<T, F: AsyncFnMut() -> Option<T>>(what: &str, mut f: F) -> T {
-    let end = tokio::time::Instant::now() + DEADLINE;
-    loop {
-        if let Some(v) = f().await {
-            return v;
-        }
-        assert!(
-            tokio::time::Instant::now() < end,
-            "timed out waiting for {what}"
-        );
-        tokio::time::sleep(POLL / 2).await;
-    }
+    Ok((leaf, framed_exchange(&mut tls, m).await))
 }
 
 #[tokio::test]
@@ -340,10 +323,9 @@ async fn udp_truncates_large_reply() {
 }
 
 #[tokio::test]
-async fn cert_reload_picks_up_new_cert() {
+async fn install_pem_swaps_served_cert() {
     let (a, b) = (gen_cert(), gen_cert());
     let fx = start(&a, &[ListenerKind::Dot]).await;
-    let watch = fx.store.spawn_watch(POLL);
     let addr = fx.addr(ListenerKind::Dot);
     let q = query("www.example.test.", RecordType::A, None);
 
@@ -351,46 +333,71 @@ async fn cert_reload_picks_up_new_cert() {
     assert_eq!(leaf, a.der);
     assert_www(&resp);
 
-    write_pair(&fx.paths, &b);
-    let resp = eventually("new cert to be served", async || {
-        let (leaf, resp) = dot_exchange(addr, client_config(&[&a, &b]), &q).await;
-        (leaf == b.der).then_some(resp)
-    })
-    .await;
+    install(&fx.store, &b);
+    let (leaf, resp) = dot_exchange(addr, client_config(&[&a, &b]), &q).await;
+    assert_eq!(leaf, b.der);
     assert_www(&resp);
-    watch.abort();
 }
 
 #[tokio::test]
 async fn half_written_cert_keeps_old() {
     let (a, b) = (gen_cert(), gen_cert());
     let fx = start(&a, &[ListenerKind::Dot]).await;
-    let watch = fx.store.spawn_watch(POLL);
     let addr = fx.addr(ListenerKind::Dot);
     let q = query("www.example.test.", RecordType::A, None);
 
-    // A cert file cut off mid-write.
-    std::fs::write(&fx.paths.cert, &b.cert[..b.cert.len() / 2]).unwrap();
-    // Wait several poll ticks so the watcher has seen the broken file.
-    tokio::time::sleep(POLL * 6).await;
+    // A cert cut off mid-write
+    let half = &b.cert.as_bytes()[..b.cert.len() / 2];
+    assert!(fx.store.install_pem(half, b.key.as_bytes()).is_err());
     for _ in 0..3 {
         let (leaf, resp) = dot_exchange(addr, client_config(&[&a, &b]), &q).await;
         assert_eq!(leaf, a.der, "garbage must not replace the served cert");
         assert_www(&resp);
     }
-    // Garbage in both files.
-    std::fs::write(&fx.paths.cert, "not a pem").unwrap();
-    std::fs::write(&fx.paths.key, "not a pem").unwrap();
-    tokio::time::sleep(POLL * 6).await;
+    assert!(fx.store.install_pem(b"not a pem", b"not a pem").is_err());
     let (leaf, _) = dot_exchange(addr, client_config(&[&a, &b]), &q).await;
     assert_eq!(leaf, a.der);
 
-    // The finished write is picked up on a later poll.
-    write_pair(&fx.paths, &b);
-    eventually("valid cert after garbage", async || {
-        let (leaf, _) = dot_exchange(addr, client_config(&[&a, &b]), &q).await;
-        (leaf == b.der).then_some(())
-    })
-    .await;
-    watch.abort();
+    // The finished pair is accepted
+    install(&fx.store, &b);
+    let (leaf, _) = dot_exchange(addr, client_config(&[&a, &b]), &q).await;
+    assert_eq!(leaf, b.der);
+}
+
+#[tokio::test]
+async fn dot_handshake_fails_with_empty_store_then_works_after_install() {
+    let a = gen_cert();
+    let fx = start_empty(&[ListenerKind::Dot, ListenerKind::Udp]).await;
+    let addr = fx.addr(ListenerKind::Dot);
+    let q = query("www.example.test.", RecordType::A, None);
+
+    assert!(fx.store.info().is_none());
+    assert!(dot_try(addr, client_config(&[&a]), &q).await.is_err());
+    // Plain DNS answers with no certificate
+    assert_www(&udp_exchange(fx.addr(ListenerKind::Udp), &q).await);
+
+    install(&fx.store, &a);
+    let (leaf, resp) = dot_exchange(addr, client_config(&[&a]), &q).await;
+    assert_eq!(leaf, a.der);
+    assert_www(&resp);
+    assert_eq!(
+        fx.store.info().unwrap().names,
+        vec!["localhost".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn install_pem_keeps_old_pair_on_mismatch() {
+    let (a, b) = (gen_cert(), gen_cert());
+    let fx = start(&a, &[ListenerKind::Dot]).await;
+    let addr = fx.addr(ListenerKind::Dot);
+    let q = query("www.example.test.", RecordType::A, None);
+
+    assert!(
+        fx.store
+            .install_pem(b.cert.as_bytes(), a.key.as_bytes())
+            .is_err()
+    );
+    let (leaf, _) = dot_exchange(addr, client_config(&[&a, &b]), &q).await;
+    assert_eq!(leaf, a.der);
 }

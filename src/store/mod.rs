@@ -9,6 +9,6 @@ pub use apply::{
     Applier, ApplyOutcome, FLAG_CONFIRM_BULK, FLAG_INTENTIONAL_EMPTY, Problem, ProblemKind, Seen,
     SeenMap,
 };
-pub use local::LocalCopy;
-pub use sync::{OnChange, SyncHandle, SyncOptions, SyncStatus, Syncer};
+pub use local::{LocalCopy, PemPair, TlsCopy};
+pub use sync::{OnChange, OnTls, SyncHandle, SyncOptions, SyncStatus, Syncer};
 pub use write::{HistoryEntry, SaveOutcome, Writer};

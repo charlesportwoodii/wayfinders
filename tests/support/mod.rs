@@ -1,7 +1,10 @@
 pub mod dns_fixtures;
+pub mod fake_acme;
+pub mod fake_cloudflare;
 pub mod fake_consul;
 mod fake_consul_probe;
 pub mod fake_dns;
+pub mod fake_issuer;
 pub mod login_page;
 pub mod no_upstream;
 pub mod pem;
