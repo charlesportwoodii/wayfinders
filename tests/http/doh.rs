@@ -6,7 +6,7 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use hickory_proto::op::{Message, Query, ResponseCode};
+use hickory_proto::op::{Edns, Message, Query, ResponseCode};
 use hickory_proto::rr::{Name, RData, RecordType};
 use support::no_upstream::NoUpstream;
 use support::test_dir::TestDir;
@@ -248,4 +248,38 @@ async fn other_paths_404_until_ui() {
     let f = start().await;
     let resp = f.client(false).get(f.url("/")).send().await.unwrap();
     assert_eq!(resp.status(), 404);
+}
+
+#[tokio::test]
+async fn doh_echoes_edns_opt() {
+    let f = start().await;
+    let mut m = Message::query();
+    m.metadata.id = 0;
+    m.metadata.recursion_desired = true;
+    m.add_query(Query::query(
+        Name::from_ascii("www.example.test.").unwrap(),
+        RecordType::A,
+    ));
+    let mut edns = Edns::new();
+    edns.set_max_payload(4096);
+    m.set_edns(edns);
+
+    let post = |body: Vec<u8>| {
+        f.client(true)
+            .post(f.url("/dns-query"))
+            .header("content-type", DNS_MESSAGE)
+            .body(body)
+            .send()
+    };
+    let with = post(m.to_vec().unwrap()).await.unwrap();
+    let with = Message::from_vec(&with.bytes().await.unwrap()).unwrap();
+    let opt = with.edns.expect("the reply carries an OPT record");
+    assert_eq!(opt.version(), 0);
+    assert_eq!(opt.max_payload(), 1232);
+
+    let without = post(wire("www.example.test.", RecordType::A))
+        .await
+        .unwrap();
+    let without = Message::from_vec(&without.bytes().await.unwrap()).unwrap();
+    assert!(without.edns.is_none());
 }

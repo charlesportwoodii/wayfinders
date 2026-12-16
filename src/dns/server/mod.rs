@@ -1,10 +1,14 @@
-//! DNS listeners: UDP, TCP, DoT, DoQ and DoH3 over the hickory server, all feeding one `Engine`.
-//! `Https` listeners (DoH over TCP plus the UI) belong to the web server and are skipped here.
+//! DNS listeners, all feeding one `Engine`: UDP, DoQ and DoH3 on the hickory server, TCP and
+//! DoT on our own stream listener (see `stream`). `Https` listeners (DoH over TCP plus the UI)
+//! belong to the web server and are skipped here.
 
 mod end_guard;
 mod handler;
 mod listener;
 mod response_meta;
+mod stream;
+mod wire_answer;
+mod wire_reply;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -13,6 +17,7 @@ use std::time::Duration;
 use hickory_server::Server;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio_util::sync::CancellationToken;
 
 use crate::config::{ListenerConfig, ListenerKind};
 use crate::dns::Engine;
@@ -21,12 +26,12 @@ use crate::tls::CertStore;
 pub(crate) use end_guard::EndGuard;
 use handler::Handler;
 use listener::Listener;
-pub(crate) use response_meta::ResponseMeta;
+use stream::StreamListener;
+pub(crate) use wire_answer::WireAnswer;
 
-/// Idle time before a TCP or TLS client is dropped, and time allowed for a handshake.
+/// Time allowed for a TLS handshake, for a DoQ or DoH3 client to stay idle, and for a stream
+/// client to take a reply.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
-/// Replies queued per TCP connection.
-const TCP_REPLY_BUFFER: usize = 32;
 /// ALPN ids from RFC 7858 (DoT), RFC 9250 (DoQ) and RFC 9114 (HTTP/3).
 const ALPN_DOT: &[u8] = b"dot";
 const ALPN_DOQ: &[u8] = b"doq";
@@ -56,7 +61,7 @@ impl DnsServer {
         certs: Arc<CertStore>,
         query_log: bool,
     ) -> Result<DnsServer, ServerError> {
-        // One hickory server per listener, so each transport can be watched on its own.
+        // One server task per listener, so each transport can be watched on its own.
         let (fatal_tx, fatal_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut out = DnsServer {
             listeners: Vec::new(),
@@ -64,7 +69,35 @@ impl DnsServer {
             fatal_tx: fatal_tx.clone(),
             fatal_rx: Some(fatal_rx),
         };
+        let answer = Arc::new(WireAnswer::new(engine.clone(), query_log));
         for l in listeners {
+            if matches!(l.kind, ListenerKind::Tcp | ListenerKind::Dot) {
+                let tcp = TcpListener::bind(l.addr)
+                    .await
+                    .map_err(|source| ServerError::Bind {
+                        kind: l.kind,
+                        addr: l.addr,
+                        source,
+                    })?;
+                let local = tcp.local_addr().map_err(|source| ServerError::Bind {
+                    kind: l.kind,
+                    addr: l.addr,
+                    source,
+                })?;
+                let tls = (l.kind == ListenerKind::Dot).then(|| certs.server_config(&[ALPN_DOT]));
+                let cancel = CancellationToken::new();
+                let stream = StreamListener::new(tcp, tls, answer.clone(), cancel.clone());
+                let task = tokio::spawn(Listener::supervise_stream(
+                    stream,
+                    l.kind,
+                    local,
+                    cancel.clone(),
+                    fatal_tx.clone(),
+                ));
+                out.listeners.push(Listener::new(cancel, task));
+                out.addrs.push((l.kind, local));
+                continue;
+            }
             let mut server = Server::new(Handler::new(engine.clone(), query_log));
             let bind = |source| ServerError::Bind {
                 kind: l.kind,
@@ -83,24 +116,7 @@ impl DnsServer {
                     server.register_socket(sock);
                     local
                 }
-                ListenerKind::Tcp => {
-                    let tcp = TcpListener::bind(l.addr).await.map_err(bind)?;
-                    let local = tcp.local_addr().map_err(bind)?;
-                    server.register_listener(tcp, CLIENT_TIMEOUT, TCP_REPLY_BUFFER);
-                    local
-                }
-                ListenerKind::Dot => {
-                    let tcp = TcpListener::bind(l.addr).await.map_err(bind)?;
-                    let local = tcp.local_addr().map_err(bind)?;
-                    server
-                        .register_tls_listener_with_tls_config(
-                            tcp,
-                            CLIENT_TIMEOUT,
-                            certs.server_config(&[ALPN_DOT]),
-                        )
-                        .map_err(|e| register(&e))?;
-                    local
-                }
+                ListenerKind::Tcp | ListenerKind::Dot | ListenerKind::Https => continue,
                 ListenerKind::Doq => {
                     let sock = UdpSocket::bind(l.addr).await.map_err(bind)?;
                     let local = sock.local_addr().map_err(bind)?;
@@ -126,7 +142,6 @@ impl DnsServer {
                         .map_err(|e| register(&e))?;
                     local
                 }
-                ListenerKind::Https => continue,
             };
             let cancel = server.shutdown_token().clone();
             let task = tokio::spawn(Listener::supervise(

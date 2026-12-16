@@ -49,8 +49,8 @@ fn shared_applies_cache_defaults() {
     assert_eq!(
         c.cache,
         CacheConfig {
-            max_ttl: 30,
-            size: 4096
+            max_ttl: 120,
+            size: 32_768
         }
     );
     assert_eq!(SharedConfig::parse(&c.to_hcl()).unwrap(), c);

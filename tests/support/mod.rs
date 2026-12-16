@@ -9,5 +9,6 @@ pub mod login_page;
 pub mod no_upstream;
 pub mod pem;
 pub mod session;
+pub mod slow_forwarder;
 pub mod test_dir;
 pub mod ui_harness;

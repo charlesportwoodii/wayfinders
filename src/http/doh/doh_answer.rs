@@ -1,20 +1,20 @@
+use std::sync::Arc;
+
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
 
 use super::{DNS_MESSAGE, DohApi, MAX_MESSAGE};
-use crate::dns::Engine;
-use crate::dns::ResponseMeta;
+use crate::dns::{Engine, WireAnswer};
 
 /// Turns one DoH request into the HTTP response that carries the DNS answer.
 pub(super) struct DohAnswer<'a> {
-    engine: &'a Engine,
+    engine: &'a Arc<Engine>,
 }
 
 impl<'a> DohAnswer<'a> {
-    pub fn new(engine: &'a Engine) -> DohAnswer<'a> {
+    pub fn new(engine: &'a Arc<Engine>) -> DohAnswer<'a> {
         DohAnswer { engine }
     }
 
@@ -43,49 +43,19 @@ impl<'a> DohAnswer<'a> {
         if wire.len() > MAX_MESSAGE {
             return StatusCode::PAYLOAD_TOO_LARGE.into_response();
         }
-        let Ok(request) = Message::from_vec(wire) else {
-            return StatusCode::BAD_REQUEST.into_response();
-        };
-
-        let mut reply = Message::response(request.metadata.id, OpCode::Query);
-        reply.queries = request.queries.clone();
-        reply.metadata.recursion_desired = request.metadata.recursion_desired;
-        reply.metadata.recursion_available = true;
-        let mut max_age = 0;
-
-        if request.metadata.message_type != MessageType::Query {
-            reply.metadata.response_code = ResponseCode::FormErr;
-        } else if request.metadata.op_code != OpCode::Query {
-            reply.metadata.response_code = ResponseCode::NotImp;
-        } else if request.queries.len() != 1 {
-            reply.metadata.response_code = ResponseCode::FormErr;
-        } else {
-            let res = self.engine.resolve(&request.queries[0]).await;
-            reply.metadata = ResponseMeta::for_reply(&request.metadata, &res);
-            max_age = res
-                .answers
-                .iter()
-                .chain(&res.authority)
-                .map(|r| r.ttl)
-                .min()
-                .unwrap_or(0);
-            reply.answers = res.answers;
-            reply.authorities = res.authority;
-        }
-
-        match reply.to_vec() {
-            Ok(bytes) => (
+        match WireAnswer::new(self.engine.clone(), false)
+            .answer(wire, None)
+            .await
+        {
+            Some(reply) => (
                 [
                     (header::CONTENT_TYPE, DNS_MESSAGE.to_string()),
-                    (header::CACHE_CONTROL, format!("max-age={max_age}")),
+                    (header::CACHE_CONTROL, format!("max-age={}", reply.max_age)),
                 ],
-                bytes,
+                reply.bytes,
             )
                 .into_response(),
-            Err(error) => {
-                curia::warn!("cannot encode DoH reply", { "error": error.to_string() });
-                StatusCode::INTERNAL_SERVER_ERROR.into_response()
-            }
+            None => StatusCode::BAD_REQUEST.into_response(),
         }
     }
 }

@@ -12,8 +12,8 @@ pub struct CacheConfig {
 impl Default for CacheConfig {
     fn default() -> Self {
         Self {
-            max_ttl: 30,
-            size: 4096,
+            max_ttl: 120,
+            size: 32_768,
         }
     }
 }

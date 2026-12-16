@@ -15,13 +15,14 @@ use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
 use support::no_upstream::NoUpstream;
 use support::pem::Pem;
+use support::slow_forwarder::SlowForwarder;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio_rustls::TlsConnector;
 use wayfinder::config::{CacheConfig, SharedConfig};
 use wayfinder::config::{ListenerConfig, ListenerKind};
 use wayfinder::dns::DnsServer;
-use wayfinder::dns::{Engine, Snapshot};
+use wayfinder::dns::{Engine, Forwarder, Snapshot};
 use wayfinder::overrides::Overrides;
 use wayfinder::tls::{CertStore, RingProvider};
 use wayfinder::zone::Zone;
@@ -49,6 +50,10 @@ fn zone_text() -> String {
 }
 
 fn engine() -> Arc<Engine> {
+    engine_with(Arc::new(NoUpstream))
+}
+
+fn engine_with(forwarder: Arc<dyn Forwarder>) -> Arc<Engine> {
     let z = Zone::parse("example.test.", &zone_text()).unwrap();
     let snap = Snapshot {
         overrides: Overrides::default(),
@@ -61,7 +66,7 @@ fn engine() -> Arc<Engine> {
     };
     Arc::new(Engine::new(
         Arc::new(ArcSwap::from_pointee(snap)),
-        Arc::new(NoUpstream),
+        forwarder,
     ))
 }
 
@@ -103,6 +108,10 @@ async fn start(first: &Pem, kinds: &[ListenerKind]) -> Fixture {
 }
 
 async fn start_empty(kinds: &[ListenerKind]) -> Fixture {
+    start_empty_with(engine(), kinds).await
+}
+
+async fn start_empty_with(engine: Arc<Engine>, kinds: &[ListenerKind]) -> Fixture {
     RingProvider::install();
     let store = CertStore::empty();
     let listeners: Vec<ListenerConfig> = kinds
@@ -112,7 +121,7 @@ async fn start_empty(kinds: &[ListenerKind]) -> Fixture {
             kind: *k,
         })
         .collect();
-    let server = DnsServer::spawn(engine(), &listeners, store.clone())
+    let server = DnsServer::spawn(engine, &listeners, store.clone())
         .await
         .unwrap();
     Fixture { store, server }
@@ -400,4 +409,152 @@ async fn install_pem_keeps_old_pair_on_mismatch() {
     );
     let (leaf, _) = dot_exchange(addr, client_config(&[&a, &b]), &q).await;
     assert_eq!(leaf, a.der);
+}
+
+async fn slow_fixture(kind: ListenerKind) -> (Fixture, Pem) {
+    let pem = gen_cert();
+    let fx = start_empty_with(engine_with(Arc::new(SlowForwarder)), &[kind]).await;
+    install(&fx.store, &pem);
+    (fx, pem)
+}
+
+fn framed(m: &Message) -> Vec<u8> {
+    let bytes = m.to_vec().unwrap();
+    let mut out = (bytes.len() as u16).to_be_bytes().to_vec();
+    out.extend_from_slice(&bytes);
+    out
+}
+
+async fn read_reply<S: AsyncReadExt + Unpin>(s: &mut S) -> Message {
+    let mut len = [0u8; 2];
+    tokio::time::timeout(DEADLINE, s.read_exact(&mut len))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut buf = vec![0u8; u16::from_be_bytes(len) as usize];
+    s.read_exact(&mut buf).await.unwrap();
+    Message::from_vec(&buf).unwrap()
+}
+
+/// Send a slow query (id 1) and a fast one (id 2) back to back; the fast reply comes first.
+async fn assert_out_of_order<S: AsyncReadExt + AsyncWriteExt + Unpin>(s: &mut S) {
+    let mut slow = query("a.slow.example.test.", RecordType::A, None);
+    slow.metadata.id = 1;
+    let mut fast = query("fast.example.test.", RecordType::A, None);
+    fast.metadata.id = 2;
+    let mut both = framed(&slow);
+    both.extend_from_slice(&framed(&fast));
+    s.write_all(&both).await.unwrap();
+    s.flush().await.unwrap();
+
+    let t = std::time::Instant::now();
+    let first = read_reply(s).await;
+    assert_eq!(
+        first.metadata.id, 2,
+        "the fast reply is not held behind the slow one"
+    );
+    assert!(
+        t.elapsed() < Duration::from_millis(500),
+        "took {:?}",
+        t.elapsed()
+    );
+    let second = read_reply(s).await;
+    assert_eq!(second.metadata.id, 1);
+}
+
+#[tokio::test]
+async fn dot_answers_pipelined_queries_out_of_order() {
+    let (fx, pem) = slow_fixture(ListenerKind::Dot).await;
+    let tcp = TcpStream::connect(fx.addr(ListenerKind::Dot))
+        .await
+        .unwrap();
+    let name = ServerName::try_from("localhost").unwrap();
+    let mut tls = TlsConnector::from(Arc::new(client_config(&[&pem])))
+        .connect(name, tcp)
+        .await
+        .unwrap();
+    assert_out_of_order(&mut tls).await;
+}
+
+#[tokio::test]
+async fn tcp_answers_pipelined_queries_out_of_order() {
+    let (fx, _) = slow_fixture(ListenerKind::Tcp).await;
+    let mut tcp = TcpStream::connect(fx.addr(ListenerKind::Tcp))
+        .await
+        .unwrap();
+    assert_out_of_order(&mut tcp).await;
+}
+
+#[tokio::test]
+async fn stream_bad_frame_closes_only_that_connection() {
+    let (fx, _) = slow_fixture(ListenerKind::Tcp).await;
+    let addr = fx.addr(ListenerKind::Tcp);
+    let mut bad = TcpStream::connect(addr).await.unwrap();
+    bad.write_all(&[0, 4, 0xde, 0xad, 0xbe, 0xef])
+        .await
+        .unwrap();
+    let mut buf = [0u8; 16];
+    let n = tokio::time::timeout(DEADLINE, bad.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap_or(0);
+    assert_eq!(n, 0, "the server closes a connection that sends garbage");
+
+    let mut good = TcpStream::connect(addr).await.unwrap();
+    let reply = framed_exchange(&mut good, &query("www.example.test.", RecordType::A, None)).await;
+    assert_www(&reply);
+}
+
+#[tokio::test]
+async fn client_gone_mid_query_keeps_listener() {
+    let (fx, _) = slow_fixture(ListenerKind::Tcp).await;
+    let addr = fx.addr(ListenerKind::Tcp);
+    let mut gone = TcpStream::connect(addr).await.unwrap();
+    gone.write_all(&framed(&query("b.slow.example.test.", RecordType::A, None)))
+        .await
+        .unwrap();
+    drop(gone);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    let mut next = TcpStream::connect(addr).await.unwrap();
+    let reply = framed_exchange(&mut next, &query("www.example.test.", RecordType::A, None)).await;
+    assert_www(&reply);
+}
+
+#[tokio::test]
+async fn client_that_stops_reading_is_closed() {
+    let (fx, _) = slow_fixture(ListenerKind::Tcp).await;
+    let tcp = TcpStream::connect(fx.addr(ListenerKind::Tcp))
+        .await
+        .unwrap();
+    let (mut rd, mut wr) = tcp.into_split();
+    // Thousands of large replies that the client never reads fill every socket buffer.
+    let flood = tokio::spawn(async move {
+        let big = framed(&query("big.example.test.", RecordType::TXT, None));
+        for _ in 0..4000 {
+            if wr.write_all(&big).await.is_err() {
+                return;
+            }
+        }
+        // Keep the write half open: a half-close would read as a normal goodbye.
+        std::future::pending::<()>().await;
+        drop(wr);
+    });
+    tokio::time::sleep(Duration::from_secs(7)).await;
+
+    let mut sink = vec![0u8; 1 << 16];
+    let closed = tokio::time::timeout(DEADLINE, async {
+        loop {
+            match rd.read(&mut sink).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await;
+    flood.abort();
+    assert!(
+        closed.is_ok(),
+        "the server keeps a connection whose client stopped reading"
+    );
 }

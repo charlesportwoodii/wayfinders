@@ -6,3 +6,13 @@ pub enum PoolId {
     Forward(Name),
     Default,
 }
+
+impl PoolId {
+    /// `default`, or the forward zone name, for logs.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Forward(name) => name.to_string(),
+            Self::Default => "default".to_string(),
+        }
+    }
+}

@@ -7,6 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::end_guard::EndGuard;
 use super::handler::Handler;
+use super::stream::StreamListener;
 use crate::config::ListenerKind;
 
 /// One running listener: its shutdown switch and the task that waits for it to end.
@@ -45,6 +46,28 @@ impl Listener {
         } else {
             curia::error!("DNS listener stopped unexpectedly", {
                 "result": format!("{result:?}"),
+                "kind": format!("{kind:?}"),
+                "addr": addr.to_string()
+            });
+        }
+    }
+
+    /// Like `supervise`, for a DoT or TCP listener on our own accept loop.
+    pub(super) async fn supervise_stream(
+        stream: StreamListener,
+        kind: ListenerKind,
+        addr: SocketAddr,
+        cancel: CancellationToken,
+        tx: UnboundedSender<String>,
+    ) {
+        let _guard = EndGuard::new(
+            tx,
+            Some(cancel.clone()),
+            format!("DNS listener {kind:?} on {addr} stopped"),
+        );
+        stream.run().await;
+        if !cancel.is_cancelled() {
+            curia::error!("DNS listener stopped unexpectedly", {
                 "kind": format!("{kind:?}"),
                 "addr": addr.to_string()
             });
