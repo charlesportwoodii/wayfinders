@@ -59,6 +59,27 @@ release.
   failed, read `/var/log/cloud-init-output.log`, fix the cause, and run the steps by hand or
   write a new card.
 
+## UDP receive buffer (sysctl)
+
+Wayfinder asks for a 1 MiB receive buffer on its DNS UDP socket. Linux grants at most
+`net.core.rmem_max`, which is 208 KB by default. The kernel charges each queued query for its
+whole network driver buffer (2-4 KB on a Pi), so 208 KB holds only about 64 queries. When a
+burst of queries arrives while Wayfinder is busy, the kernel drops the rest and counts them in
+`RcvbufErrors` (`/proc/net/snmp`, the `Udp:` line). When the limit is too low, Wayfinder logs
+`udp receive buffer smaller than asked; raise net.core.rmem_max` at start.
+
+Raise the limit on each node:
+
+```sh
+printf 'net.core.rmem_max = 4194304\n' | sudo tee /etc/sysctl.d/90-wayfinder.conf
+sudo sysctl --system
+sudo systemctl restart wayfinder
+```
+
+Check it: the start-up warning is gone (`journalctl -u wayfinder -b`), and `RcvbufErrors` does not
+go up under load. The cost is at most 1 MiB of kernel memory for the socket, used only while
+queries are queued.
+
 ## Checks after first boot
 
 - `ssh -v <user>@<host>` with a CA-signed key logs in, and the log shows

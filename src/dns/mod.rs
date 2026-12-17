@@ -12,7 +12,7 @@ pub use crate::errors::ForwardError;
 pub use cache::{Cache, CacheHit};
 pub use engine::{Engine, Forwarded, Forwarder, PoolId, Resolution, Step};
 pub(crate) use frame::Frame;
-pub use server::DnsServer;
+pub use server::{DnsServer, UdpBind};
 pub(crate) use server::{EndGuard, WireAnswer};
 pub use snapshot::{SharedSnapshot, Snapshot};
 pub use upstream::{ForwardLog, UpstreamPools};

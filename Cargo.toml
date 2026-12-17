@@ -27,6 +27,7 @@ rustls = { version = "0.23.48", default-features = false, features = ["ring", "s
 serde_json = "1"
 serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.21"
+socket2 = "0.6.5"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "fs", "io-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1.0"

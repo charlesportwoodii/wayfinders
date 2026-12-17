@@ -7,6 +7,7 @@ mod handler;
 mod listener;
 mod response_meta;
 mod stream;
+mod udp_bind;
 mod wire_answer;
 mod wire_reply;
 
@@ -27,6 +28,7 @@ pub(crate) use end_guard::EndGuard;
 use handler::Handler;
 use listener::Listener;
 use stream::StreamListener;
+pub use udp_bind::UdpBind;
 pub(crate) use wire_answer::WireAnswer;
 
 /// Time allowed for a TLS handshake, for a DoQ or DoH3 client to stay idle, and for a stream
@@ -111,7 +113,7 @@ impl DnsServer {
             };
             let bound = match l.kind {
                 ListenerKind::Udp => {
-                    let sock = UdpSocket::bind(l.addr).await.map_err(bind)?;
+                    let sock = UdpBind::open(l.addr).map_err(bind)?;
                     let local = sock.local_addr().map_err(bind)?;
                     server.register_socket(sock);
                     local
