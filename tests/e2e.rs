@@ -190,3 +190,75 @@ async fn two_nodes_share_one_issued_certificate() {
     a.running.shutdown().await;
     b.running.shutdown().await;
 }
+
+#[tokio::test]
+async fn token_from_ui_adds_override_that_resolves() {
+    let consul = Consul::start().await;
+    let a = start_node("node-a.example.test", consul.url()).await;
+
+    let resp =
+        a.ui.post(
+            "/tokens",
+            &[
+                ("action", "mint"),
+                ("name", "agent"),
+                ("overrides", "write"),
+                ("zones", "none"),
+            ],
+        )
+        .await;
+    assert_eq!(resp.status().as_u16(), 200);
+    let page = resp.text().await.unwrap();
+    let start = page.find("wf_").expect("the minted token is shown");
+    let token: String = page[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+
+    let resp =
+        a.ui.http
+            .post(a.ui.url("/api/v1/overrides/dns_records"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({"name": "agent.example.test", "content": "192.0.2.50"}))
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(
+        resp.status().as_u16(),
+        200,
+        "{}",
+        resp.text().await.unwrap()
+    );
+
+    let ip = Ipv4Addr::new(192, 0, 2, 50);
+    wait_for(
+        &a,
+        Transport::Udp,
+        "agent.example.test.",
+        ip,
+        Instant::now() + PROPAGATION,
+    )
+    .await;
+
+    let metrics = a.ui.http.get(a.ui.url("/metrics")).send().await.unwrap();
+    assert_eq!(metrics.status().as_u16(), 200);
+    let text = metrics.text().await.unwrap();
+    assert!(
+        text.contains(
+            "wayfinder_api_requests_total{route=\"/api/v1/overrides/dns_records\",status=\"200\"} 1"
+        ),
+        "{text}"
+    );
+    let line = text
+        .lines()
+        .find(|l| {
+            l.starts_with(
+                "wayfinder_dns_queries_total{listener=\"udp\",step=\"override\",rcode=\"NOERROR\"}",
+            )
+        })
+        .expect("override queries are counted");
+    let n: f64 = line.rsplit(' ').next().unwrap().parse().unwrap();
+    assert!(n >= 1.0, "{line}");
+
+    a.running.shutdown().await;
+}

@@ -25,8 +25,6 @@ use name_math::NameMath;
 use super::snapshot::{SharedSnapshot, Snapshot};
 use crate::zone::Zone;
 
-/// TTL of every override answer.
-const OVERRIDE_TTL: u32 = 3600;
 /// A CNAME chain longer than this is a loop.
 const MAX_CNAME_HOPS: usize = 8;
 
@@ -36,6 +34,9 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// TTL of every override answer.
+    pub const OVERRIDE_TTL: u32 = 3600;
+
     pub fn new(snapshot: SharedSnapshot, forwarder: Arc<dyn Forwarder>) -> Engine {
         Engine {
             snapshot,
@@ -52,10 +53,14 @@ impl Engine {
             let qtype = q.query_type();
             let mut local = Self::override_answer(&snap, q.name(), qtype);
             let mut step = Step::Override;
+            let mut zone = None;
             if matches!(local, Local::Miss) {
                 step = Step::Zone;
                 local = match Self::zone_for(&snap, q.name()) {
-                    Some(z) => Self::zone_answer(z, q.name(), qtype),
+                    Some(z) => {
+                        zone = Some(&z.origin);
+                        Self::zone_answer(z, q.name(), qtype)
+                    }
                     None => Local::Miss,
                 };
             }
@@ -63,9 +68,9 @@ impl Engine {
             match local {
                 Local::Answer(mut a) => {
                     chain.append(&mut a);
-                    return Self::done(chain, step);
+                    return Self::done(chain, step, zone.cloned());
                 }
-                Local::Nodata => return Self::done(chain, step),
+                Local::Nodata => return Self::done(chain, step, zone.cloned()),
                 Local::Cname(rec, target) => {
                     chain.push(*rec);
                     q = Query::query(target, qtype);
@@ -82,6 +87,7 @@ impl Engine {
                                 authority: f.authority,
                                 authoritative: false,
                                 step,
+                                zone: None,
                             }
                         }
                         Err(_) => Resolution::servfail(step),
@@ -105,7 +111,7 @@ impl Engine {
                 (IpAddr::V6(ip), RecordType::AAAA) => RData::AAAA(AAAA(ip)),
                 _ => continue,
             };
-            answers.push(Record::from_rdata(name.clone(), OVERRIDE_TTL, data));
+            answers.push(Record::from_rdata(name.clone(), Self::OVERRIDE_TTL, data));
         }
         if found {
             return if answers.is_empty() {
@@ -123,7 +129,7 @@ impl Engine {
                 answers.extend(e.names.iter().map(|n| {
                     let mut target = n.clone();
                     target.set_fqdn(true);
-                    Record::from_rdata(name.clone(), OVERRIDE_TTL, RData::PTR(PTR(target)))
+                    Record::from_rdata(name.clone(), Self::OVERRIDE_TTL, RData::PTR(PTR(target)))
                 }));
             }
             if !answers.is_empty() {
@@ -224,13 +230,14 @@ impl Engine {
         Some(best.clone())
     }
 
-    fn done(answers: Vec<Record>, step: Step) -> Resolution {
+    fn done(answers: Vec<Record>, step: Step, zone: Option<Name>) -> Resolution {
         Resolution {
             rcode: ResponseCode::NoError,
             answers,
             authority: Vec::new(),
             authoritative: true,
             step,
+            zone,
         }
     }
 

@@ -73,6 +73,7 @@ fn start_tls(
             changes.fetch_add(1, Ordering::SeqCst);
         }),
         on_tls,
+        wayfinder::tokens::TokenStore::new_shared(dir.join("tokens.json")),
         fast(),
     )
 }

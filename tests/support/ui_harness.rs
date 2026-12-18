@@ -135,17 +135,37 @@ impl UiHarness {
         let writer = Writer::new(client.clone(), PREFIX.into());
         let pools = UpstreamPools::new(&shared);
         let status_certs = CertStore::empty();
+        let tokens = wayfinder::tokens::TokenStore::new_shared(dir.0.join("tokens.json"));
+        let sync = Arc::new(Syncer::spawn(
+            client.clone(),
+            PREFIX.into(),
+            "node-a.example.test".into(),
+            LocalCopy::new(dir.0.join("local")),
+            snapshot.clone(),
+            Arc::new(|_| {}),
+            Arc::new(|_: &[u8], _: &[u8]| {}),
+            tokens.clone(),
+        ));
+        let metrics = wayfinder::metrics::MetricsRegistry::new_shared();
+        let cluster = wayfinder::metrics::ClusterView::new_shared(
+            wayfinder::metrics::NodeGauges::new_shared(
+                metrics.clone(),
+                sync.clone(),
+                snapshot.clone(),
+                status_certs.clone(),
+                pools.clone(),
+            ),
+            Arc::new(writer.clone()),
+            "node-a.example.test".into(),
+        );
         let state = AppState {
             writer: Arc::new(writer.clone()),
             snapshot: snapshot.clone(),
-            sync: Arc::new(Syncer::spawn(
+            sync,
+            tokens,
+            token_writer: Arc::new(wayfinder::tokens::TokenWriter::new(
                 client.clone(),
                 PREFIX.into(),
-                "node-a.example.test".into(),
-                LocalCopy::new(dir.0.join("local")),
-                snapshot,
-                Arc::new(|_| {}),
-                Arc::new(|_: &[u8], _: &[u8]| {}),
             )),
             pools: pools.clone(),
             auth: Arc::new(
@@ -159,8 +179,9 @@ impl UiHarness {
             listeners: vec![(ListenerKind::Udp, ([127, 0, 0, 1], 5353).into())],
             certs: status_certs.clone(),
             acme: None,
+            cluster,
         };
-        let app = HttpApp::router(engine).merge(UiApp::router(state));
+        let app = HttpApp::router(engine, metrics).merge(UiApp::router(state));
         let server = HttpServer::spawn((Ipv4Addr::LOCALHOST, 0).into(), app, certs)
             .await
             .unwrap();

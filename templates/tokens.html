@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% block content %}
+{% include "banner.html" %}
+
+<div class="head">
+<div><h1 class="t1">API tokens</h1><p class="sub">A token lets a script or an agent call <span class="mono">/api/v1</span> with <span class="mono">Authorization: Bearer</span>. Each token can only reach what its scopes allow. The secret is shown once, when the token is made.</p></div>
+<div class="acts"><a class="btn primary" href="#mint-token">Mint token</a></div>
+</div>
+
+<section class="panel pad stack newrec" id="mint-token" aria-label="Mint token">
+<h2 class="t2">New token</h2>
+<form class="stack" method="post" action="/tokens">
+<input type="hidden" name="csrf" value="{{ shell.csrf }}">
+<input type="hidden" name="action" value="mint">
+<div class="form">
+<label class="field s2">Name<input class="input" name="name" value="{{ form.name }}" placeholder="ci-agent" required></label>
+<label class="field s1">Overrides<select class="input" name="overrides"><option value="none"{% if form.overrides == "none" || form.overrides.is_empty() %} selected{% endif %}>None</option><option value="read"{% if form.overrides == "read" %} selected{% endif %}>Read</option><option value="write"{% if form.overrides == "write" %} selected{% endif %}>Write</option></select></label>
+<label class="field s1">Zones<select class="input" name="zones"><option value="none"{% if form.zones == "none" || form.zones.is_empty() %} selected{% endif %}>None</option><option value="read"{% if form.zones == "read" %} selected{% endif %}>Read</option><option value="write"{% if form.zones == "write" %} selected{% endif %}>Write</option></select></label>
+<label class="field s2">Only these zones (optional)<input class="input mono" name="only" value="{{ form.only }}" placeholder="example.test, lab.example.net"></label>
+</div>
+<div class="formbar"><span class="note">Leave the zone list empty for every zone. Write includes read. Only a token with write on every zone can create a zone.</span><button class="btn primary" type="submit">Mint token</button></div>
+</form>
+</section>
+
+<section class="panel" aria-label="API tokens">
+<ul class="list cols4">
+<li class="hd"><span></span><span>Name</span><span>Scopes</span><span>Last used</span><span></span></li>
+{% for r in rows %}
+<li>
+<span class="c-type"><span class="dot gap"></span></span>
+<span class="c-name">{{ r.name }} <span class="mono note">{{ r.id }}</span></span>
+<span class="c-val">{% for s in r.scopes %}<span class="pill ok mono">{{ s }}</span> {% endfor %}</span>
+<span class="c-note">{{ r.last_used }}</span>
+<span class="c-act">
+<form class="inl" method="post" action="/tokens"><input type="hidden" name="csrf" value="{{ shell.csrf }}"><input type="hidden" name="action" value="rotate"><input type="hidden" name="id" value="{{ r.id }}"><button class="ibtn" type="submit" aria-label="Rotate token"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"></path></svg></button></form>
+<form class="inl" method="post" action="/tokens"><input type="hidden" name="csrf" value="{{ shell.csrf }}"><input type="hidden" name="action" value="revoke"><input type="hidden" name="id" value="{{ r.id }}"><button class="ibtn del" type="submit" aria-label="Revoke token"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13"></path></svg></button></form>
+</span>
+</li>
+{% endfor %}
+</ul>
+{% if rows.is_empty() %}<div class="listfoot note">No API tokens yet.</div>{% endif %}
+</section>
+{% endblock %}

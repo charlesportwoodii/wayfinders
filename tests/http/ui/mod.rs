@@ -5,4 +5,5 @@ mod home;
 mod names;
 mod overrides;
 mod status;
+mod tokens;
 mod zones;

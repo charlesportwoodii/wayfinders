@@ -2,6 +2,7 @@
 //! connection are answered at the same time, not one after another.
 
 mod conn;
+mod stream_gauge;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,13 +15,16 @@ use tokio_util::sync::CancellationToken;
 
 use super::CLIENT_TIMEOUT;
 use crate::dns::WireAnswer;
+use crate::metrics::labels::{DropReason, ListenerLabel};
 use conn::StreamConn;
+use stream_gauge::StreamGauge;
 
 pub(super) struct StreamListener {
     tcp: TcpListener,
     tls: Option<Arc<rustls::ServerConfig>>,
     answer: Arc<WireAnswer>,
     cancel: CancellationToken,
+    listener: ListenerLabel,
 }
 
 impl StreamListener {
@@ -37,12 +41,14 @@ impl StreamListener {
         tls: Option<Arc<rustls::ServerConfig>>,
         answer: Arc<WireAnswer>,
         cancel: CancellationToken,
+        listener: ListenerLabel,
     ) -> StreamListener {
         StreamListener {
             tcp,
             tls,
             answer,
             cancel,
+            listener,
         }
     }
 
@@ -52,7 +58,11 @@ impl StreamListener {
         let slots = Arc::new(Semaphore::new(Self::STREAM_CONNS_MAX));
         let mut conns = JoinSet::new();
         let acceptor = self.tls.clone().map(TlsAcceptor::from);
+        let metrics = self.answer.metrics().clone();
         loop {
+            if slots.available_permits() == 0 {
+                metrics.dropped(self.listener, DropReason::StreamSlotsFull);
+            }
             let slot = tokio::select! {
                 s = slots.clone().acquire_owned() => s.expect("the semaphore is never closed"),
                 _ = self.cancel.cancelled() => return,
@@ -61,6 +71,7 @@ impl StreamListener {
                 got = self.tcp.accept() => match got {
                     Ok(pair) => pair,
                     Err(e) => {
+                        metrics.dropped(self.listener, DropReason::AcceptFailed);
                         curia::warn!("stream accept failed", { "error": e.to_string() });
                         tokio::time::sleep(Self::ACCEPT_RETRY).await;
                         continue;
@@ -68,10 +79,19 @@ impl StreamListener {
                 },
                 _ = self.cancel.cancelled() => return,
             };
-            let conn = StreamConn::new(self.answer.clone(), peer, self.cancel.child_token());
+            let conn = StreamConn::new(
+                self.answer.clone(),
+                peer,
+                self.cancel.child_token(),
+                self.listener,
+            );
             let acceptor = acceptor.clone();
+            // Counted before the spawn, so a task dropped before its first poll still gives
+            // its count back.
+            let open = StreamGauge::new(metrics.clone(), self.listener);
             conns.spawn(async move {
                 let _slot = slot;
+                let _open = open;
                 match acceptor {
                     None => conn.serve(tcp).await,
                     Some(acceptor) => {

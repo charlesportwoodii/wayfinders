@@ -86,6 +86,26 @@ impl Writer {
             .map(|e| (e.value, e.modify_index)))
     }
 
+    /// Every key under `rel_prefix`, relative to the store prefix, with its value and
+    /// ModifyIndex.
+    pub async fn list_indexed(
+        &self,
+        rel_prefix: &str,
+    ) -> Result<Vec<(String, Vec<u8>, u64)>, WriteError> {
+        let base = self.full("");
+        let l = self.client.list(&self.full(rel_prefix), None).await?;
+        Ok(l.entries
+            .into_iter()
+            .filter_map(|e| {
+                Some((
+                    e.key.strip_prefix(&base)?.to_string(),
+                    e.value,
+                    e.modify_index,
+                ))
+            })
+            .collect())
+    }
+
     /// Every key under `rel_prefix` (relative to the configured prefix) with its value.
     pub async fn list(&self, rel_prefix: &str) -> Result<Vec<(String, Vec<u8>)>, WriteError> {
         let base = self.full("");

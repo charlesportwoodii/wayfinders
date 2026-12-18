@@ -11,7 +11,8 @@ use axum::extract::DefaultBodyLimit;
 use axum::http::{HeaderMap, header};
 use axum::routing::get;
 
-use crate::dns::Engine;
+use crate::dns::{Engine, WireAnswer};
+use crate::metrics::MetricsRegistry;
 use doh_answer::DohAnswer;
 use params::Params;
 
@@ -22,14 +23,15 @@ const MAX_MESSAGE: usize = 65535;
 pub struct DohApi;
 
 impl DohApi {
-    pub fn router(engine: Arc<Engine>) -> Router {
+    pub fn router(engine: Arc<Engine>, metrics: Arc<MetricsRegistry>) -> Router {
+        let answer = Arc::new(WireAnswer::new(engine, false, metrics));
         Router::new()
             .route(
                 "/dns-query",
                 get(routes::get_query).post(routes::post_query),
             )
             .layer(DefaultBodyLimit::max(MAX_MESSAGE))
-            .with_state(engine)
+            .with_state(answer)
     }
 
     /// True when the request says its body is a DNS message.

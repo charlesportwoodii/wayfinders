@@ -35,6 +35,7 @@ impl HealthProber {
             set.spawn(async move {
                 let ok = pools.exchange(&member, &query).await.is_ok();
                 member.healthy.store(ok, Ordering::Relaxed);
+                pools.metrics().upstream_healthy(&member.addr_text, ok);
             });
         }
         while set.join_next().await.is_some() {}

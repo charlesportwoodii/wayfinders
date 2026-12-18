@@ -12,4 +12,4 @@ mod syncer;
 pub use sync_handle::SyncHandle;
 pub use sync_options::SyncOptions;
 pub use sync_status::SyncStatus;
-pub use syncer::{OnChange, OnTls, Syncer};
+pub use syncer::{OnChange, OnHeartbeat, OnTls, Syncer};

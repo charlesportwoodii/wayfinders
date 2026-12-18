@@ -5,7 +5,7 @@ pub struct Shell {
     pub version: &'static str,
     pub node_name: String,
     pub csrf: String,
-    /// Nav entry to mark: `zones`, `overrides`, `forwarding`, `history` or `status`.
+    /// Nav entry to mark: `zones`, `overrides`, `forwarding`, `history`, `status` or `tokens`.
     pub active: &'static str,
     pub dot: &'static str,
     pub state: &'static str,

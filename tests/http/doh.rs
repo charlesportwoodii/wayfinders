@@ -48,6 +48,7 @@ struct Fixture {
     _dir: TestDir,
     server: HttpServer,
     cert_der: Vec<u8>,
+    metrics: Arc<wayfinder::metrics::MetricsRegistry>,
 }
 
 impl Fixture {
@@ -85,7 +86,8 @@ async fn start() -> Fixture {
             ck.signing_key.serialize_pem().as_bytes(),
         )
         .unwrap();
-    let app = HttpApp::router(engine());
+    let metrics = wayfinder::metrics::MetricsRegistry::new_shared();
+    let app = HttpApp::router(engine(), metrics.clone());
     let server = HttpServer::spawn((Ipv4Addr::LOCALHOST, 0).into(), app, certs)
         .await
         .unwrap();
@@ -93,6 +95,7 @@ async fn start() -> Fixture {
         _dir: dir,
         server,
         cert_der: ck.cert.der().to_vec(),
+        metrics,
     }
 }
 
@@ -282,4 +285,42 @@ async fn doh_echoes_edns_opt() {
         .unwrap();
     let without = Message::from_vec(&without.bytes().await.unwrap()).unwrap();
     assert!(without.edns.is_none());
+}
+
+#[tokio::test]
+async fn doh_queries_and_bad_bytes_are_counted_on_doh_listener() {
+    let f = start().await;
+    let resp = f
+        .client(true)
+        .post(f.url("/dns-query"))
+        .header("content-type", DNS_MESSAGE)
+        .body(wire("www.example.test.", RecordType::A))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let resp = f
+        .client(true)
+        .post(f.url("/dns-query"))
+        .header("content-type", DNS_MESSAGE)
+        .body(vec![1u8, 2, 3])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let s = f.metrics.snapshot();
+    assert_eq!(
+        s.value(
+            "dns_queries_total",
+            &[("listener", "doh"), ("step", "zone"), ("rcode", "NOERROR")]
+        ),
+        Some(1.0)
+    );
+    assert_eq!(
+        s.value(
+            "dns_dropped_total",
+            &[("listener", "doh"), ("reason", "formerr")]
+        ),
+        Some(1.0)
+    );
 }

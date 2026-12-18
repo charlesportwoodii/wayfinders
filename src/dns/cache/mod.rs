@@ -104,6 +104,11 @@ impl Cache {
             .is_some_and(|at| at.elapsed() < Self::STALE_REFRESH)
     }
 
+    /// Entries held now.
+    pub fn entries(&self) -> u64 {
+        self.store.load().entry_count()
+    }
+
     /// The current generation; take it before asking an upstream, for `put_if_current`.
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)

@@ -1,3 +1,5 @@
+pub mod api_harness;
+pub mod counting_alloc;
 pub mod dns_fixtures;
 pub mod fake_acme;
 pub mod fake_cloudflare;

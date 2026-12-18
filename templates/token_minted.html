@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="msg ok" role="status"><span class="grow"><strong>{% if rotated %}Token {{ name }} rotated.{% else %}Token {{ name }} minted.{% endif %}</strong> Copy it now. It is not shown again; this node keeps only its hash.{% if rotated %} The old token stops working from the next sync on.{% endif %}</span></div>
+
+<div class="head">
+<div><h1 class="t1">API tokens</h1></div>
+<div class="acts"><a class="btn primary" href="/tokens">Done</a></div>
+</div>
+
+<section class="panel pad stack" aria-label="New token">
+<label class="field">Token<input class="input mono" value="{{ token }}" readonly></label>
+<p class="note">Send it as <span class="mono">Authorization: Bearer &lt;token&gt;</span> to <span class="mono">/api/v1</span>.</p>
+</section>
+{% endblock %}

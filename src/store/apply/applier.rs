@@ -280,16 +280,22 @@ impl Applier {
         }
     }
 
-    /// Keys of KV entries that count for change detection: everything but `nodes/` and `acme/`.
+    /// Keys of KV entries that count for change detection: everything but `nodes/`, `acme/`
+    /// and `tokens/`.
     pub fn data_signature(kv: &KvList, prefix: &str) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         let nodes = format!("{prefix}nodes/");
         let acme = format!("{prefix}acme/");
+        let tokens = format!("{prefix}tokens/");
         let keys: BTreeSet<(&str, u64, u64)> = kv
             .entries
             .iter()
-            .filter(|e| !e.key.starts_with(&nodes) && !e.key.starts_with(&acme))
+            .filter(|e| {
+                !e.key.starts_with(&nodes)
+                    && !e.key.starts_with(&acme)
+                    && !e.key.starts_with(&tokens)
+            })
             .map(|e| (e.key.as_str(), e.modify_index, e.flags))
             .collect();
         keys.hash(&mut h);

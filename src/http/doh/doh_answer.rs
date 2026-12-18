@@ -6,16 +6,17 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 use super::{DNS_MESSAGE, DohApi, MAX_MESSAGE};
-use crate::dns::{Engine, WireAnswer};
+use crate::dns::WireAnswer;
+use crate::metrics::labels::ListenerLabel;
 
 /// Turns one DoH request into the HTTP response that carries the DNS answer.
 pub(super) struct DohAnswer<'a> {
-    engine: &'a Arc<Engine>,
+    answer: &'a Arc<WireAnswer>,
 }
 
 impl<'a> DohAnswer<'a> {
-    pub fn new(engine: &'a Arc<Engine>) -> DohAnswer<'a> {
-        DohAnswer { engine }
+    pub fn new(answer: &'a Arc<WireAnswer>) -> DohAnswer<'a> {
+        DohAnswer { answer }
     }
 
     /// The answer to a GET request: `dns` is the base64url query parameter.
@@ -43,10 +44,7 @@ impl<'a> DohAnswer<'a> {
         if wire.len() > MAX_MESSAGE {
             return StatusCode::PAYLOAD_TOO_LARGE.into_response();
         }
-        match WireAnswer::new(self.engine.clone(), false)
-            .answer(wire, None)
-            .await
-        {
+        match self.answer.answer(wire, None, ListenerLabel::Doh).await {
             Some(reply) => (
                 [
                     (header::CONTENT_TYPE, DNS_MESSAGE.to_string()),

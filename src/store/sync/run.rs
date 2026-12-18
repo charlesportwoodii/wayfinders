@@ -3,10 +3,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::time::Instant;
 
-use super::{OnChange, OnTls, SyncOptions, SyncStatus};
+use super::{OnChange, OnHeartbeat, OnTls, SyncOptions, SyncStatus};
 use crate::consul::{Client, KvList, TxnOp};
 use crate::dns::SharedSnapshot;
-use crate::store::{Applier, LocalCopy, SeenMap};
+use crate::metrics::labels::HeldReason;
+use crate::store::{Applier, LocalCopy, Problem, SeenMap};
+use crate::tokens::TokenStore;
 
 /// Shortest blocking wait, so a status timer that is already due does not spin.
 const MIN_WAIT: Duration = Duration::from_millis(50);
@@ -19,11 +21,16 @@ pub(super) struct Run {
     snapshot: SharedSnapshot,
     on_change: OnChange,
     on_tls: OnTls,
+    tokens: Arc<TokenStore>,
     opts: SyncOptions,
     status: Arc<Mutex<SyncStatus>>,
+    heartbeat: Arc<Mutex<Option<OnHeartbeat>>>,
 }
 
 impl Run {
+    /// Heartbeats above this size log a warning. Consul refuses values over 512 KiB.
+    const HEARTBEAT_WARN: usize = 256 * 1024;
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         client: Client,
@@ -33,6 +40,7 @@ impl Run {
         snapshot: SharedSnapshot,
         on_change: OnChange,
         on_tls: OnTls,
+        tokens: Arc<TokenStore>,
         opts: SyncOptions,
     ) -> Run {
         Run {
@@ -43,13 +51,19 @@ impl Run {
             snapshot,
             on_change,
             on_tls,
+            tokens,
             opts,
             status: Arc::new(Mutex::new(SyncStatus::default())),
+            heartbeat: Arc::new(Mutex::new(None)),
         }
     }
 
     pub(super) fn status(&self) -> Arc<Mutex<SyncStatus>> {
         self.status.clone()
+    }
+
+    pub(super) fn heartbeat(&self) -> Arc<Mutex<Option<OnHeartbeat>>> {
+        self.heartbeat.clone()
     }
 
     pub(super) async fn run(self) {
@@ -62,10 +76,14 @@ impl Run {
             Ok(None) => {}
             Err(e) => curia::warn!("local copy not loaded", { "error": e.to_string() }),
         }
+        if let Err(e) = self.tokens.load_local() {
+            curia::warn!("local token file not loaded", { "error": e.to_string() });
+        }
 
         let mut index = 0u64;
         let mut sig: Option<u64> = None;
         let mut seen = SeenMap::new();
+        let mut data_problems: Vec<Problem> = Vec::new();
         let mut tls_seen: Option<(u64, u64)> = None;
         let mut backoff = self.opts.backoff_start;
         let mut next_status = Instant::now() + self.opts.node_status_every;
@@ -101,9 +119,9 @@ impl Run {
                 continue;
             }
             self.pass_tls(&list, &mut tls_seen);
+            let token_problems = self.tokens.apply(&list, &self.prefix);
             let new_sig = Applier::data_signature(&list, &self.prefix);
             let mut applied = false;
-            let mut problems = None;
             if sig != Some(new_sig) {
                 let current = self.snapshot.load_full();
                 let out =
@@ -124,7 +142,7 @@ impl Run {
                         "detail": p.detail.clone(),
                     });
                 }
-                problems = Some(out.problems);
+                data_problems = out.problems;
                 sig = Some(new_sig);
                 applied = true;
             }
@@ -134,9 +152,22 @@ impl Run {
                 st.consul_ok = true;
                 st.last_sync = Some(SystemTime::now());
                 st.index = index;
-                if let Some(p) = problems {
-                    st.problems = p;
+                // A problem counts once, when it first appears, not again on every later apply.
+                if applied {
+                    let new: Vec<&'static str> = data_problems
+                        .iter()
+                        .filter(|p| !st.problems.contains(p))
+                        .map(|p| HeldReason::of(p.kind).as_str())
+                        .collect();
+                    for reason in new {
+                        *st.held.entry(reason).or_insert(0) += 1;
+                    }
                 }
+                st.problems = data_problems
+                    .iter()
+                    .chain(&token_problems)
+                    .cloned()
+                    .collect();
             }
             if applied {
                 self.write_node_status(index);
@@ -169,14 +200,21 @@ impl Run {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let body = serde_json::json!({
-            "applied_index": applied_index,
-            "at": at,
-            "version": env!("CARGO_PKG_VERSION"),
-        });
+        let mut body = serde_json::Map::new();
+        body.insert("applied_index".into(), applied_index.into());
+        body.insert("at".into(), at.into());
+        body.insert("version".into(), env!("CARGO_PKG_VERSION").into());
+        let extra = self.heartbeat.lock().unwrap().clone();
+        if let Some(f) = extra {
+            body.extend(f());
+        }
+        let text = serde_json::Value::Object(body).to_string();
+        if text.len() > Self::HEARTBEAT_WARN {
+            curia::warn!("heartbeat is large", { "bytes": text.len() as u64, "limit": Self::HEARTBEAT_WARN as u64 });
+        }
         let op = TxnOp::Set {
             key: format!("{}nodes/{}", self.prefix, self.node_name),
-            value: body.to_string().into_bytes(),
+            value: text.into_bytes(),
             flags: 0,
         };
         let client = self.client.clone();

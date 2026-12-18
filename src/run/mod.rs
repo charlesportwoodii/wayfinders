@@ -24,13 +24,17 @@ use crate::dns::EndGuard;
 use crate::dns::{Engine, UpstreamPools};
 use crate::dns::{SharedSnapshot, Snapshot};
 use crate::errors::{RunError, ServerError};
+use crate::http::api::{ApiApp, ApiState, FailLimiter};
+use crate::http::metrics::MetricsApp;
 use crate::http::ui::{AppState, Auth, UiApp};
 use crate::http::{HttpApp, HttpServer};
 use crate::logging::LogSetup;
+use crate::metrics::{ClusterView, MetricsRegistry, NodeGauges};
 use crate::overrides::Overrides;
 use crate::store::Writer;
 use crate::store::{LocalCopy, OnTls, Syncer, TlsCopy};
 use crate::tls::CertStore;
+use crate::tokens::{TokenStore, TokenWriter};
 pub use running::Running;
 pub use runtime_urls::RuntimeUrls;
 use stop_signal::StopSignal;
@@ -145,7 +149,10 @@ impl NodeRuntime {
                 Self::empty_snapshot()
             }
         };
+        let metrics = MetricsRegistry::new_shared();
+        metrics.relabel_zones(&first.zones.keys().cloned().collect::<Vec<_>>());
         let pools = UpstreamPools::new(&first.shared);
+        pools.attach_metrics(metrics.clone());
         let snapshot: SharedSnapshot = Arc::new(ArcSwap::from_pointee(first));
         let engine = Arc::new(Engine::new(snapshot.clone(), pools.clone()));
 
@@ -154,6 +161,7 @@ impl NodeRuntime {
             &cfg.listeners,
             certs.clone(),
             cfg.log.query_log,
+            metrics.clone(),
         )
         .await?;
         let fatal_tx = dns.fatal_sender();
@@ -182,18 +190,47 @@ impl NodeRuntime {
         // config rebuilds the upstream pools.
         let client = Client::new(cfg.consul.address.clone(), cfg.consul.token.clone());
         let on_change_pools = pools.clone();
+        let on_change_metrics = metrics.clone();
+        let tokens = TokenStore::new_shared(cfg.data_dir.join("tokens.json"));
+        // Tokens are checked from the local file before the first sync, as DNS is.
+        if let Err(e) = tokens.load_local() {
+            curia::warn!("local token file not loaded", { "error": e.to_string() });
+        }
         let sync = Arc::new(Syncer::spawn(
             client.clone(),
             cfg.consul.prefix.clone(),
             cfg.node_name.clone(),
             local,
             snapshot.clone(),
-            Arc::new(move |s: &Snapshot| on_change_pools.reconfigure(&s.shared)),
+            Arc::new(move |s: &Snapshot| {
+                on_change_pools.reconfigure(&s.shared);
+                on_change_metrics.relabel_zones(&s.zones.keys().cloned().collect::<Vec<_>>());
+            }),
             Self::on_tls(certs.clone(), tls_copy),
+            tokens.clone(),
         ));
-        let writer = Writer::new(client.clone(), cfg.consul.prefix.clone());
+        let writer = Arc::new(Writer::new(client.clone(), cfg.consul.prefix.clone()));
+        let gauges = NodeGauges::new_shared(
+            metrics.clone(),
+            sync.clone(),
+            snapshot.clone(),
+            certs.clone(),
+            pools.clone(),
+        );
+        let cluster = ClusterView::new_shared(gauges, writer.clone(), cfg.node_name.clone());
+        let (beat_cluster, beat_tokens) = (cluster.clone(), tokens.clone());
+        sync.set_heartbeat(Arc::new(move || {
+            let mut extra = serde_json::Map::new();
+            if let Ok(m) = serde_json::to_value(beat_cluster.local()) {
+                extra.insert("metrics".into(), m);
+            }
+            if let Ok(t) = serde_json::to_value(beat_tokens.last_used()) {
+                extra.insert("token_last_used".into(), t);
+            }
+            extra
+        }));
         tasks.tasks.push(tokio::spawn(TombstonePruner::run(
-            writer.clone(),
+            (*writer).clone(),
             PRUNE_FIRST,
             PRUNE_EVERY,
         )));
@@ -208,18 +245,32 @@ impl NodeRuntime {
         };
 
         if !https.is_empty() {
+            let api = ApiState::new_shared(
+                writer.clone(),
+                snapshot.clone(),
+                sync.clone(),
+                tokens.clone(),
+                FailLimiter::new(),
+                metrics.clone(),
+            );
             let state = AppState {
-                writer: Arc::new(writer),
+                writer,
                 snapshot,
                 sync,
                 pools,
                 auth,
+                tokens,
+                token_writer: Arc::new(TokenWriter::new(client.clone(), cfg.consul.prefix.clone())),
                 node_name: cfg.node_name.clone(),
                 listeners: addrs.clone(),
                 certs: certs.clone(),
                 acme,
+                cluster: cluster.clone(),
             };
-            let app = HttpApp::router(engine).merge(UiApp::router(state));
+            let app = HttpApp::router(engine, metrics.clone())
+                .merge(UiApp::router(state))
+                .merge(ApiApp::router(api))
+                .merge(MetricsApp::router(cluster));
             for tcp in https {
                 let server = HttpServer::spawn_bound(tcp, app.clone(), certs.clone())?;
                 // The guard is made here, so it fires even when the task is stopped before its first poll.

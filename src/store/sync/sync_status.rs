@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::time::SystemTime;
 
 use crate::store::Problem;
@@ -8,4 +9,6 @@ pub struct SyncStatus {
     pub last_sync: Option<SystemTime>,
     pub index: u64,
     pub problems: Vec<Problem>,
+    /// Changes held back since start, by reason (`parse`, `tombstone`, `bulk`, `wipe`).
+    pub held: BTreeMap<&'static str, u64>,
 }

@@ -1,5 +1,5 @@
 use hickory_proto::op::ResponseCode;
-use hickory_proto::rr::Record;
+use hickory_proto::rr::{Name, Record};
 
 use super::Step;
 
@@ -11,6 +11,8 @@ pub struct Resolution {
     pub authoritative: bool,
     /// Where the last part of the answer came from (after any CNAME chase).
     pub step: Step,
+    /// The local zone that gave the last part of the answer, if one did.
+    pub zone: Option<Name>,
 }
 
 impl Resolution {
@@ -21,6 +23,7 @@ impl Resolution {
             authority: Vec::new(),
             authoritative: false,
             step,
+            zone: None,
         }
     }
 }

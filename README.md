@@ -39,8 +39,9 @@ stops.
 | 443 TCP | DNS over HTTPS and the web UI | `https` |
 | 443 UDP | DNS over HTTP/3 | `doh3` |
 
-DoH and the UI share TCP 443. Requests to `/dns-query` are DNS. All other paths are the UI.
-`/healthz` answers `ok` without a login.
+DoH, the UI, the REST API and the metrics share TCP 443. Requests to `/dns-query` are DNS,
+`/api/` is the REST API and `/metrics` is Prometheus text. All other paths are the UI. `/healthz`
+answers `ok` without a login.
 
 ## Configuration
 
@@ -97,7 +98,8 @@ All keys are under the prefix.
 | `shared.hcl` | Shared settings (above) |
 | `history/<key>/<unix-ms>` | Earlier versions of a key |
 | `deleted/<zone>` | Tombstone for a deleted zone |
-| `nodes/<name>` | Each node's last-seen state |
+| `nodes/<name>` | Each node's heartbeat: last-seen state, metrics, API token last use |
+| `tokens/<id>` | An API token: name, scopes and the SHA-256 hash of its secret |
 | `tls/cert`, `tls/key` | The shared certificate chain and key (PEM), used by every node |
 | `acme/account` | The ACME account credentials |
 | `acme/lock` | Held by a Consul session while one node renews the certificate |
@@ -115,6 +117,62 @@ node keeps the last good copy in `<data_dir>/tls/`. A node with an `acme` block 
 issue and renew it through Let's Encrypt DNS-01 with a Cloudflare API token: it checks a few
 seconds after start and then every 12 hours, and renews when less than a third of the lifetime
 is left. A Consul session lock makes sure one node renews at a time. There is no certbot.
+
+## REST API
+
+Scripts and agents can change zones and overrides through `/api/v1` on the HTTPS port. Paths
+and bodies follow Cloudflare's v4 API, so the shapes look familiar:
+
+| Method | Path |
+|---|---|
+| GET, POST | `/api/v1/zones` |
+| GET, PATCH | `/api/v1/zones/{zone}` (PATCH changes the SOA) |
+| GET, POST | `/api/v1/zones/{zone}/dns_records` |
+| GET, PATCH, PUT, DELETE | `/api/v1/zones/{zone}/dns_records/{id}` |
+| POST | `/api/v1/zones/{zone}/dns_records/batch` |
+| GET, POST | `/api/v1/overrides/dns_records` |
+| GET, PATCH, PUT, DELETE | `/api/v1/overrides/dns_records/{id}` |
+| POST | `/api/v1/overrides/dns_records/batch` |
+| GET | `/api/v1/user/tokens/verify` |
+
+`/api/openapi.json` describes every route. Every reply is
+`{success, errors, messages, result, result_info}`.
+
+- The zone id is the zone name, for example `/api/v1/zones/example.test/dns_records`.
+- A record id is computed from the record's name, type and content. It changes when the record
+  changes; an old id gives 404.
+- A write that loses a race to another node is tried again up to 3 times. Send
+  `If-Match: <modify_index>` to fail with 412 instead.
+- Removing more than half of a zone needs `confirm_bulk`; emptying the overrides needs
+  `confirm_empty`.
+
+```sh
+curl -H "Authorization: Bearer wf_..." -H "Content-Type: application/json" \
+  -d '{"name": "agent.example.test", "content": "192.0.2.50"}' \
+  https://dns.example.test/api/v1/overrides/dns_records
+```
+
+### API tokens
+
+Mint tokens on the **API tokens** page of the UI. A token's secret is shown once; Consul keeps
+only its hash, so every node accepts it. Each token has scopes: `overrides:read` or
+`overrides:write`, and `zones:read` or `zones:write` for every zone or for a list of zones.
+Write includes read. Only a token with write on every zone can create a zone. The page shows
+when each token was last used on any node, and rotates or revokes it.
+
+## Metrics
+
+Prometheus text, no login, on the HTTPS port:
+
+- `/metrics`: this node.
+- `/metrics/cluster`: every node, each series with a `node` label. Other nodes' values come
+  from their heartbeat in Consul (every 30 s).
+
+Scrape one or the other, not both, or every series counts twice. Families include
+`wayfinder_dns_queries_total`, `wayfinder_dns_query_duration_seconds`,
+`wayfinder_dns_dropped_total`, `wayfinder_cache_lookups_total`,
+`wayfinder_upstream_attempts_total`, `wayfinder_consul_up`, `wayfinder_sync_held_total` and
+`wayfinder_tls_cert_expiry_timestamp_seconds`.
 
 ## Install
 

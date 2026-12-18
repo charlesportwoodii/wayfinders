@@ -1,4 +1,5 @@
 mod acme_error;
+mod api_error;
 mod auth_error;
 mod config_error;
 mod consul_error;
@@ -10,10 +11,12 @@ mod run_error;
 mod server_error;
 mod store_error;
 mod tls_error;
+mod token_error;
 mod write_error;
 mod zone_error;
 
 pub use acme_error::AcmeError;
+pub use api_error::ApiError;
 pub use auth_error::AuthError;
 pub use config_error::ConfigError;
 pub use consul_error::ConsulError;
@@ -25,5 +28,6 @@ pub use run_error::RunError;
 pub use server_error::ServerError;
 pub use store_error::StoreError;
 pub use tls_error::TlsError;
+pub use token_error::TokenError;
 pub use write_error::WriteError;
 pub use zone_error::ZoneError;

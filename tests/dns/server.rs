@@ -1,3 +1,4 @@
+mod handler;
 mod udp_bind;
 
 use crate::support;

@@ -31,6 +31,8 @@ use super::engine::{Forwarded, Forwarder, PoolId};
 use super::health::HealthProber;
 use crate::config::{Protocol, SharedConfig, Upstream};
 use crate::errors::ForwardError;
+use crate::metrics::MetricsRegistry;
+use crate::metrics::labels::CacheResult;
 use crate::tls::RingProvider;
 use conn::Io;
 use exchange::UpstreamExchange;
@@ -53,6 +55,7 @@ pub struct UpstreamPools {
     shared: Mutex<SharedConfig>,
     /// This value's own `Arc`, so a forward can hand work to spawned tasks.
     this: Weak<UpstreamPools>,
+    metrics: ArcSwap<MetricsRegistry>,
 }
 
 impl UpstreamPools {
@@ -79,6 +82,7 @@ impl UpstreamPools {
             log: ForwardLog::new(ForwardLog::LOG_EVERY),
             shared: Mutex::new(shared.clone()),
             this: this.clone(),
+            metrics: ArcSwap::new(MetricsRegistry::new_shared()),
         })
     }
 
@@ -93,13 +97,29 @@ impl UpstreamPools {
             *current = shared.clone();
         }
         let next = State::new(shared, &self.state.load());
+        self.metrics.load().relabel_upstreams(&next.metric_keys());
         self.state.store(Arc::new(next));
         self.cache.reset(shared.cache.size, shared.cache.max_ttl);
+    }
+
+    /// Count cache lookups, upstream attempts and upstream health in `metrics` from now on.
+    pub fn attach_metrics(&self, metrics: Arc<MetricsRegistry>) {
+        metrics.relabel_upstreams(&self.state.load().metric_keys());
+        self.metrics.store(metrics);
+    }
+
+    pub(in crate::dns) fn metrics(&self) -> arc_swap::Guard<Arc<MetricsRegistry>> {
+        self.metrics.load()
     }
 
     /// Run the health probe every `interval` until the handle is aborted or the pools drop.
     pub fn spawn_health(self: &Arc<Self>, interval: Duration) -> JoinHandle<()> {
         tokio::spawn(HealthProber::run(Arc::downgrade(self), interval))
+    }
+
+    /// Answers held in the cache now.
+    pub fn cache_entries(&self) -> u64 {
+        self.cache.entries()
     }
 
     /// Every upstream with its current health, for the status page.
@@ -220,10 +240,20 @@ impl UpstreamPools {
 #[async_trait]
 impl Forwarder for UpstreamPools {
     async fn forward(&self, pool: &PoolId, query: &Query) -> Result<Forwarded, ForwardError> {
+        let metrics = self.metrics.load();
         let stale = match self.cache.get(query) {
-            Some(CacheHit::Fresh(hit)) => return Ok(hit),
-            Some(CacheHit::Stale(old)) => Some(old),
-            None => None,
+            Some(CacheHit::Fresh(hit)) => {
+                metrics.cache(CacheResult::Fresh);
+                return Ok(hit);
+            }
+            Some(CacheHit::Stale(old)) => {
+                metrics.cache(CacheResult::Stale);
+                Some(old)
+            }
+            None => {
+                metrics.cache(CacheResult::Miss);
+                None
+            }
         };
         let state = self.state();
         let members = state.members(pool)?;

@@ -13,6 +13,7 @@ mod overrides;
 mod shell;
 mod shell_problem;
 mod status;
+mod tokens;
 mod zones;
 
 use std::sync::Arc;
@@ -27,6 +28,7 @@ use history::HistoryPage;
 use home::HomePage;
 use overrides::OverridesPage;
 use status::StatusPage;
+use tokens::TokensPage;
 use zones::ZonesPage;
 
 use auth::{AuthPage, Authed, CsrfForm};
@@ -37,6 +39,7 @@ use shell_problem::ShellProblem;
 pub use app_state::{AppState, Shared};
 pub use auth::{Auth, Password};
 pub use names::NameInput;
+pub(crate) use zones::RecordKind;
 
 pub struct UiApp;
 
@@ -51,6 +54,7 @@ impl UiApp {
             .merge(ForwardsPage::routes())
             .merge(HistoryPage::routes())
             .merge(StatusPage::routes())
+            .merge(TokensPage::routes())
             .merge(Asset::routes())
             .layer(middleware::from_fn(UiHeaders::apply))
             .with_state(Arc::new(state))

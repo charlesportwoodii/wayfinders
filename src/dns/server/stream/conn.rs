@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 use super::super::CLIENT_TIMEOUT;
 use super::StreamListener;
 use crate::dns::{Frame, WireAnswer};
+use crate::metrics::labels::{DropReason, ListenerLabel};
 
 /// One client connection on a DoT or TCP listener. Each query is answered in its own task,
 /// and replies are written in the order they finish.
@@ -17,6 +18,7 @@ pub(super) struct StreamConn {
     answer: Arc<WireAnswer>,
     peer: SocketAddr,
     cancel: CancellationToken,
+    listener: ListenerLabel,
 }
 
 impl StreamConn {
@@ -29,11 +31,13 @@ impl StreamConn {
         answer: Arc<WireAnswer>,
         peer: SocketAddr,
         cancel: CancellationToken,
+        listener: ListenerLabel,
     ) -> StreamConn {
         StreamConn {
             answer,
             peer,
             cancel,
+            listener,
         }
     }
 
@@ -72,19 +76,27 @@ impl StreamConn {
                     _ = bad.cancelled() => return writer.abort(),
                     _ = self.cancel.cancelled() => return writer.abort(),
                 };
-                let (answer, tx, bad, peer) =
-                    (self.answer.clone(), tx.clone(), bad.clone(), self.peer);
+                let (answer, tx, bad, peer, listener) = (
+                    self.answer.clone(),
+                    tx.clone(),
+                    bad.clone(),
+                    self.peer,
+                    self.listener,
+                );
                 queries.spawn(async move {
                     let _permit = permit;
-                    match answer.answer(&wire, Some(peer)).await {
+                    match answer.answer(&wire, Some(peer), listener).await {
                         Some(reply) => match Frame::wrap(&reply.bytes) {
                             Some(frame) => {
                                 let _ = tx.send(frame).await;
                             }
-                            None => curia::warn!("DNS reply too long for a stream", {
-                                "client": peer.to_string(),
-                                "bytes": reply.bytes.len() as u64
-                            }),
+                            None => {
+                                answer.metrics().dropped(listener, DropReason::TooLong);
+                                curia::warn!("DNS reply too long for a stream", {
+                                    "client": peer.to_string(),
+                                    "bytes": reply.bytes.len() as u64
+                                })
+                            }
                         },
                         None => bad.cancel(),
                     }

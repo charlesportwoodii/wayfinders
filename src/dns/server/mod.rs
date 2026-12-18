@@ -23,6 +23,8 @@ use tokio_util::sync::CancellationToken;
 use crate::config::{ListenerConfig, ListenerKind};
 use crate::dns::Engine;
 use crate::errors::ServerError;
+use crate::metrics::MetricsRegistry;
+use crate::metrics::labels::ListenerLabel;
 use crate::tls::CertStore;
 pub(crate) use end_guard::EndGuard;
 use handler::Handler;
@@ -53,15 +55,24 @@ impl DnsServer {
         listeners: &[ListenerConfig],
         certs: Arc<CertStore>,
     ) -> Result<DnsServer, ServerError> {
-        Self::spawn_with_query_log(engine, listeners, certs, false).await
+        Self::spawn_with_query_log(
+            engine,
+            listeners,
+            certs,
+            false,
+            MetricsRegistry::new_shared(),
+        )
+        .await
     }
 
-    /// Like `spawn`; with `query_log` set, each query logs one `info` line.
+    /// Like `spawn`; with `query_log` set, each query logs one `info` line. Every query is
+    /// counted in `metrics`.
     pub async fn spawn_with_query_log(
         engine: Arc<Engine>,
         listeners: &[ListenerConfig],
         certs: Arc<CertStore>,
         query_log: bool,
+        metrics: Arc<MetricsRegistry>,
     ) -> Result<DnsServer, ServerError> {
         // One server task per listener, so each transport can be watched on its own.
         let (fatal_tx, fatal_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -71,7 +82,7 @@ impl DnsServer {
             fatal_tx: fatal_tx.clone(),
             fatal_rx: Some(fatal_rx),
         };
-        let answer = Arc::new(WireAnswer::new(engine.clone(), query_log));
+        let answer = Arc::new(WireAnswer::new(engine.clone(), query_log, metrics.clone()));
         for l in listeners {
             if matches!(l.kind, ListenerKind::Tcp | ListenerKind::Dot) {
                 let tcp = TcpListener::bind(l.addr)
@@ -88,7 +99,13 @@ impl DnsServer {
                 })?;
                 let tls = (l.kind == ListenerKind::Dot).then(|| certs.server_config(&[ALPN_DOT]));
                 let cancel = CancellationToken::new();
-                let stream = StreamListener::new(tcp, tls, answer.clone(), cancel.clone());
+                let stream = StreamListener::new(
+                    tcp,
+                    tls,
+                    answer.clone(),
+                    cancel.clone(),
+                    ListenerLabel::of(l.kind),
+                );
                 let task = tokio::spawn(Listener::supervise_stream(
                     stream,
                     l.kind,
@@ -100,7 +117,12 @@ impl DnsServer {
                 out.addrs.push((l.kind, local));
                 continue;
             }
-            let mut server = Server::new(Handler::new(engine.clone(), query_log));
+            let mut server = Server::new(Handler::new(
+                engine.clone(),
+                query_log,
+                metrics.clone(),
+                ListenerLabel::of(l.kind),
+            ));
             let bind = |source| ServerError::Bind {
                 kind: l.kind,
                 addr: l.addr,

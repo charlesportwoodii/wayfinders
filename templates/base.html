@@ -22,6 +22,7 @@
 <a href="/forwards"{% if shell.active == "forwards" %} class="on" aria-current="page"{% endif %}>Forwarding</a>
 <a href="/history"{% if shell.active == "history" %} class="on" aria-current="page"{% endif %}>History</a>
 <a href="/status"{% if shell.active == "status" %} class="on" aria-current="page"{% endif %}>Status</a>
+<a href="/tokens"{% if shell.active == "tokens" %} class="on" aria-current="page"{% endif %}>API tokens</a>
 </div>
 <form class="signout" method="post" action="/logout">
 <input type="hidden" name="csrf" value="{{ shell.csrf }}">

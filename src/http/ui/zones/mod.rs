@@ -15,7 +15,7 @@ use axum::routing::{get, post};
 
 use super::Shared;
 use loaded::Loaded;
-use record_kind::RecordKind;
+pub(crate) use record_kind::RecordKind;
 use service::ZonePageService;
 use ttl::Ttl;
 

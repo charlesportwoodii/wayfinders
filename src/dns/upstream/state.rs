@@ -60,6 +60,26 @@ impl State {
         n
     }
 
+    /// Every (pool, upstream address) pair, for the metric labels.
+    pub(super) fn metric_keys(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self
+            .forwards
+            .iter()
+            .flat_map(|(name, members)| {
+                let pool = PoolId::Forward(name.clone()).label();
+                members
+                    .iter()
+                    .map(move |m| (pool.clone(), m.upstream.addr.to_string()))
+            })
+            .collect();
+        out.extend(
+            self.default
+                .iter()
+                .map(|m| (PoolId::Default.label(), m.upstream.addr.to_string())),
+        );
+        out
+    }
+
     fn member_for(up: &Upstream, all: &mut Vec<Arc<Member>>, old: &State) -> Arc<Member> {
         if let Some(m) = all.iter().find(|m| m.upstream == *up) {
             return m.clone();

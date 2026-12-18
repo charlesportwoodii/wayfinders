@@ -1,4 +1,5 @@
 mod forward_log;
+mod hedge;
 
 use crate::support;
 

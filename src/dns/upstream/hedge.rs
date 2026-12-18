@@ -7,6 +7,7 @@ use tokio::time::{Instant, sleep_until};
 
 use super::{Member, UpstreamPools};
 use crate::config::Upstream;
+use crate::metrics::labels::UpstreamResult;
 
 /// One forwarded query raced over a pool's members: the next member starts when the ones
 /// running have not answered within `HEDGE_DELAY`, or at once when one fails.
@@ -50,6 +51,18 @@ impl Hedge {
                 Some(done) = running.join_next() => {
                     let Ok((idx, elapsed, result)) = done else { continue };
                     let up = &order[idx].upstream;
+                    let outcome = match &result {
+                        Ok(msg) => match msg.metadata.response_code {
+                            ResponseCode::ServFail => UpstreamResult::ServFail,
+                            ResponseCode::Refused => UpstreamResult::Refused,
+                            _ => UpstreamResult::Ok,
+                        },
+                        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => UpstreamResult::Timeout,
+                        Err(_) => UpstreamResult::Error,
+                    };
+                    pools
+                        .metrics()
+                        .upstream(pool, &order[idx].addr_text, outcome, elapsed);
                     match result {
                         Ok(msg) if Self::is_good(&msg) => return Ok((msg, up.clone())),
                         Ok(msg) => {
